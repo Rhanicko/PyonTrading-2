@@ -1,10 +1,13 @@
 export type DataStatus = "LIVE" | "DELAYED" | "STALE" | "DISCONNECTED" | "MARKET_CLOSED" | "NOT_CONFIGURED" | "HISTORY_INSUFFICIENT" | "SOURCE_ERROR";
 
+export interface KeepAwakeStatus {
+  enabled: boolean; active: boolean; supported: boolean; power_ac: boolean | null; monitoring_active: boolean;
+  state: "OFF" | "PENDING" | "ACTIVE" | "RESEARCH_INACTIVE" | "ON_BATTERY" | "POWER_UNKNOWN" | "UNSUPPORTED" | "ERROR" | "STOPPED";
+  error: string | null; observed_at_utc: string;
+}
+
 export interface Envelope { source: string; source_timestamp_utc: string | null; observed_at_utc: string; data_status: DataStatus; reason_codes: string[]; }
 export interface Connection extends Envelope { terminal_connected: boolean; terminal_path: string | null; broker_server: string | null; account_mode: "DEMO" | "LIVE" | "UNKNOWN"; configured_symbol: string | null; gold_symbols: { name: string; visible: boolean }[]; }
-export interface HfmDemoStatus extends Envelope { ready: boolean; account_mode: "DEMO" | "LIVE" | "UNKNOWN"; broker_server: string | null; configured_symbol: string | null; }
-export interface HfmAccountStatus extends Envelope { connected: boolean; account_mode: "DEMO" | "LIVE" | "UNKNOWN"; broker_server: string | null; account_id_suffix: string | null; configured_symbol: string | null; }
-export interface HfmAccountFinancials extends Envelope { account_mode: "DEMO" | "LIVE" | "UNKNOWN"; broker_server: string | null; account_id_suffix: string | null; currency: string | null; balance: number | null; equity: number | null; }
 export interface Quote extends Envelope { symbol: string | null; bid: number | null; ask: number | null; spread_price: number | null; spread_points: number | null; tick_age_seconds: number | null; digits: number | null; raw_source_timestamp_utc?: string | null; broker_clock_offset_seconds?: number; timestamp_normalized?: boolean; }
 export interface Candle { open_time_utc: string; open: number; high: number; low: number; close: number; tick_volume: number; completed: boolean; raw_open_time_utc?: string | null; broker_clock_offset_seconds?: number; timestamp_normalized?: boolean; }
 export interface Candles extends Envelope { symbol: string | null; timeframe: string; candles: Candle[]; }
@@ -25,7 +28,7 @@ export interface JournalEvaluation { id: number; evaluation_at_utc: string; symb
 export interface SignalJournal extends Envelope { evaluations: JournalEvaluation[]; }
 export type ConfigurableStrategyId = "STRUCTURE_ALIGNMENT" | "MOMENTUM_ALIGNMENT" | "RANGE_BREAKOUT";
 export interface StrategySetting { strategy_id: ConfigurableStrategyId; enabled: boolean; updated_at_utc: string | null; }
-export interface StrategySettings extends Envelope { symbol: string | null; settings: StrategySetting[]; }
+export interface StrategySettings extends Envelope { symbol: string | null; controls_available: boolean; settings: StrategySetting[]; }
 export interface SignalForwardOutcome {
   signal_id: string;
   label_version: string;
@@ -39,6 +42,40 @@ export interface SignalForwardOutcome {
   directional_state: "FAVORABLE" | "ADVERSE" | "FLAT";
   source: "MT5_COMPLETED_M5_CANDLES";
   labelled_at_utc: string;
+}
+export interface SignalLevelOutcome {
+  label_version: string;
+  state: "UNAVAILABLE" | "TRACKING" | "TP1_TOUCHED" | "TP2_TOUCHED" | "SL_TOUCHED" | "TP1_THEN_SL" | "AMBIGUOUS" | "HORIZON_ENDED" | "DATA_GAP" | "AWAITING_DATA";
+  review_state: "CURRENT" | "EXPIRED" | "UNKNOWN";
+  source: "MT5_COMPLETED_BROKER_CANDLES";
+  timeframe: "M1" | "M5";
+  tracking_end_utc: string | null;
+  observed_through_utc: string | null;
+  entry_touched_at_utc: string | null;
+  tp1_touched_at_utc: string | null;
+  tp2_touched_at_utc: string | null;
+  stop_touched_at_utc: string | null;
+  first_barrier: "NONE" | "SL" | "TP1" | "AMBIGUOUS";
+  coverage_state: "UNAVAILABLE" | "COMPLETE" | "GAPS" | "PENDING";
+  expected_bars: number; observed_bars: number; excluded_prefix_seconds: number;
+  favorable_excursion_r: number | null; adverse_excursion_r: number | null;
+  reason_codes: string[];
+}
+export interface SignalLifetime {
+  signal_id: string; broker_server: string; symbol: string; provided_at_utc: string;
+  case_context: { captured_at_utc?: string; quote?: { spread_points?: number | null } | null;
+    session_regime?: { session_label?: string; volatility_regime?: string; market_regime?: string } | null;
+    event_risk_state?: string; strategy_ensemble?: { decision?: string } | null } | null;
+  review: { state: "CURRENT" | "EXPIRED" | "UNKNOWN"; scheduled_at_utc: string | null };
+  invalidation: { state: "NOT_TRACKED"; invalidated_at_utc: null };
+  duration_estimate: { state: "NOT_ESTABLISHED"; predicted_range_minutes: null; reason: string };
+  followups: { horizon_minutes: 15 | 60 | 240 | 1440; outcome: SignalLevelOutcome }[];
+  limitations: string[];
+}
+export interface SignalOutcomeSummary {
+  automatic_signals: number; overlapping_clusters: number; favorable_closes: number; adverse_closes: number;
+  outcome_counts: Record<string, number>; performance_state: string; reason_codes: string[];
+  offset: number; has_more: boolean; scope: "CURRENT_PAGE_SAME_BROKER";
 }
 export interface SignalHistoryEntry {
   signal_id: string;
@@ -62,8 +99,9 @@ export interface SignalHistoryEntry {
   signal_proof?: ResearchSignalProof | null;
   expires_at_utc?: string | null;
   forward_outcome?: SignalForwardOutcome | null;
+  level_outcome?: SignalLevelOutcome | null;
 }
-export interface SignalHistory extends Envelope { entries: SignalHistoryEntry[]; }
+export interface SignalHistory extends Envelope { entries: SignalHistoryEntry[]; broker_server?: string | null; symbol?: string | null; outcome_summary?: SignalOutcomeSummary | null; }
 export interface HistoricalArchiveCoverage {
   source: string;
   broker_server: string | null;
@@ -77,8 +115,9 @@ export interface HistoricalArchiveCoverage {
   reason_codes: string[];
 }
 export interface SourceCapability {
-  source_id: "MT5_TERMINAL" | "BROKER_CANDLES" | "BROKER_TICK_ACTIVITY" | "BROKER_DEPTH" | "USD_CALENDAR" | "CROSS_MARKET_CONTEXT" | "LICENSED_FUTURES_FLOW";
+  source_id: "MT5_TERMINAL" | "BROKER_QUOTE" | "BROKER_CANDLES" | "BROKER_TICK_ACTIVITY" | "BROKER_DEPTH" | "USD_CALENDAR" | "CROSS_MARKET_CONTEXT" | "LICENSED_FUTURES_FLOW";
   label: string;
+  requirement: "REQUIRED" | "SUPPORTING" | "OPTIONAL";
   data_status: DataStatus;
   state: "READY" | "ACTION_REQUIRED" | "UNAVAILABLE";
   source_category: VolumeSourceCategory;
@@ -87,7 +126,7 @@ export interface SourceCapability {
   setup_hint: string;
   reason_codes: string[];
 }
-export interface SourceCapabilities extends Envelope { symbol: string | null; capabilities: SourceCapability[]; archives: HistoricalArchiveCoverage[]; }
+export interface SourceCapabilities extends Envelope { symbol: string | null; broker_server: string | null; capabilities: SourceCapability[]; archives: HistoricalArchiveCoverage[]; }
 export type VolumeSourceCategory = "BROKER_TICK_PROXY" | "ESTIMATED_DELTA" | "FUTURES_EXECUTED_FLOW" | "FUTURES_MARKET_DEPTH" | "UNAVAILABLE";
 export interface StrategyJournalEvent { event_id: string; occurred_at_utc: string; symbol: string; candle_open_utc: string; strategy_id: string; strategy_version: string; state: string; direction: string; disposition: string; data_sources: VolumeSourceCategory[]; reason_codes: string[]; }
 export interface StrategyJournal extends Envelope { events: StrategyJournalEvent[]; }
@@ -122,14 +161,18 @@ export interface ResearchCoverage {
   unprocessed_archived_bars: number;
   first_unprocessed_m5_open_utc: string | null;
 }
-export interface ResearchPipelineStatus { state: "RUNNING" | "PAUSING" | "PAUSED" | "STOPPED"; enabled: boolean; symbol: string | null; last_cycle_at_utc: string | null; last_error: string | null; last_market_data_status?: DataStatus | null; coverage?: ResearchCoverage; }
+export interface ResearchPipelineStatus { state: "RUNNING" | "PAUSING" | "PAUSED" | "STOPPED"; enabled: boolean; symbol: string | null; last_cycle_at_utc: string | null; last_error: string | null; last_market_data_status?: DataStatus | null; coverage?: ResearchCoverage;
+  latest_failed_job?: { anchor_time_utc: string; completed_at_utc: string; reason_codes: string[] } | null;
+  metrics?: { last_review_diagnostics?: { decision_id: string; total_duration_ms: number; bots: Record<string, { stage: string; duration_ms: number; timing_basis: string }> }; calibration_state?: "RUNNING" | "ERROR" | "IDLE"; calibration_error?: string | null; history_read_errors?: Record<string, string>; collection_read_errors?: Record<string, string>; pending_jobs?: number; worker_failures?: number; last_failure?: { at_utc: string; stage: string; error_type: string; sqlite_errorcode: number | null } | null };
+}
 export interface SignalProofAudit { source: "LOCAL_FROZEN_RESEARCH_RUNS"; sample_limit: number; sampled_runs: number; proof_evaluated_runs: number; eligible_runs: number; published_signals: number; latest_proof_anchor_utc: string | null; failed_checks: { code: string; runs: number }[]; reason_codes: string[]; }
 export interface WalkForwardMetrics { trials: number; wins: number; losses: number; gross_points: number; net_points: number | null; spread_adjusted_expectancy_points?: number | null; spread_adjusted_profit_factor?: number | null; spread_adjusted_max_drawdown_points?: number | null; spread_adjusted_win_rate_percent?: number | null; }
 export interface WalkForwardStrategy { strategy_id: string; strategy_version: string; selected_hold_bars: number | null; training: WalkForwardMetrics; validation: WalkForwardMetrics; held_out: WalkForwardMetrics; state: "REVIEW_REQUIRED" | "INSUFFICIENT_DATA"; reason_codes: string[]; walk_forward?: { training_candles: number; validation_start_utc: string; validation_end_utc: string; selected_hold_bars: number | null; validation: WalkForwardMetrics }[]; }
-export interface WalkForwardValidation extends Envelope { symbol: string | null; broker_server: string | null; timeframe: "M5"; dataset_start_utc: string | null; dataset_end_utc: string | null; completed_candles: number; cache_hit: boolean; results: WalkForwardStrategy[]; limitation: string; }
-export interface ValidationSummary { symbol: string | null; total_frozen_decisions: number; paper_candidates: number; labelled_candidates: number; directional_matches: number; accuracy_percent: number | null; calibration_state: "INSUFFICIENT_LABELS" | "REVIEW_REQUIRED"; walk_forward: Record<string, number | null>; regime_counts: Record<string, number>; maximum_drawdown_points: number | null; cost_status: "SPREAD_ONLY" | "COSTS_INCOMPLETE"; proof_audit?: SignalProofAudit; reason_codes: string[]; }
+export interface WalkForwardValidation extends Envelope { job_state?: "RUNNING" | "COMPLETE" | "FAILED"; job_id?: string | null; job_started_at_utc?: string | null; job_finished_at_utc?: string | null; symbol: string | null; broker_server: string | null; timeframe: "M5"; dataset_start_utc: string | null; dataset_end_utc: string | null; completed_candles: number; cache_hit: boolean; results: WalkForwardStrategy[]; limitation: string; }
+export interface ValidationSummary { symbol: string | null; total_frozen_decisions: number; paper_candidates: number; labelled_candidates: number; directional_observations?: number; labelled_directional_observations?: number; directional_matches: number; accuracy_percent: number | null; calibration_state: "INSUFFICIENT_LABELS" | "UNSCOPED_EVIDENCE" | "REVIEW_REQUIRED"; walk_forward: Record<string, number | null>; regime_counts: Record<string, number>; maximum_drawdown_points: number | null; cost_status: "SPREAD_ONLY" | "COSTS_INCOMPLETE"; proof_audit?: SignalProofAudit; reason_codes: string[]; }
 export interface Research extends Envelope { symbol: string | null; research_window_hours: number; market_state: "DATA UNAVAILABLE" | "NO TRADE" | "WATCH LONG" | "WATCH SHORT"; validation_state: "NOT_VALIDATED"; analysis_timeframes: TimeframeEvidence[]; bots: ResearchBot[]; evidence_observations: number; data_quality: DataQuality | null; session_regime: SessionRegime | null; cross_market: CrossMarketFeature[]; official_macro_sources: OfficialMacroSource[]; event_risk_state: string; strategy_ensemble: StrategyEnsemble | null; professional_analysis: ProfessionalAnalysis | null; operations: Operations | null; live_research_watch: LiveResearchWatch | null; }
 export interface LiveResearchWatch extends Envelope {
+  decision_id?: string | null;
   top_down?: TopDownValidation | null;
   symbol: string | null;
   lifecycle: "ACTIVE_RESEARCH_WATCH" | "WITHHELD" | "EXPIRED" | "UNAVAILABLE";
@@ -177,8 +220,21 @@ export interface MarketScan extends Envelope {
   correlations: { first_symbol: string; second_symbol: string; return_correlation: number; shared_return_bars: number; shared_currencies: string[]; overlapping_exposure: boolean }[];
 }
 export interface MarketAnalysis extends Envelope { symbol: string | null; analysis_mode: "RESEARCH_SCREEN_V4_PROFESSIONAL_MODULES" | "RESEARCH_SCREEN_V5_SHARED_TOP_DOWN"; top_down?: TopDownValidation | null; decision: "NO_TRADE" | "WATCH_LONG" | "WATCH_SHORT"; market_context: "UPWARD_STRUCTURE" | "DOWNWARD_STRUCTURE" | "MIXED_STRUCTURE" | "UNAVAILABLE"; summary: string; gates: { label: string; state: "PASS" | "WATCH" | "BLOCK"; reason: string }[]; analysis_timeframes: TimeframeEvidence[]; supporting_facts: string[]; data_quality: DataQuality | null; session_regime: SessionRegime | null; cross_market: CrossMarketFeature[]; official_macro_sources: OfficialMacroSource[]; event_risk_state: string; strategy_ensemble: StrategyEnsemble | null; professional_analysis: ProfessionalAnalysis | null; paper_trading: PaperTrading | null; }
-export interface BacktestStrategyResult { strategy_id: "PRICE_STRUCTURE_BASELINE" | "ICT_LIQUIDITY_REVERSAL" | "MOMENTUM_CONTINUATION" | "M5_TREND_PULLBACK" | "LIQUIDITY_SWEEP_PROXY" | "VWAP_TICK_PROXY_MOMENTUM" | "OPENING_RANGE_BREAKOUT" | "VOLUME_PROFILE_PROXY_AUCTION" | "ORDER_FLOW_FUTURES_CONFIRMATION"; strategy_version: string; observed_signals: number; completed_trials: number; gross_wins: number; gross_losses: number; gross_points: number; /** Spread-adjusted only; not net P&L without commission, slippage, swap, and fill data. */ net_points: number | null; reason_codes: string[]; }
-export interface Backtest extends Envelope { run_id: string | null; symbol: string | null; timeframe: "M5"; dataset_start_utc: string | null; dataset_end_utc: string | null; completed_candles: number; results: BacktestStrategyResult[]; cost_model: string; limitation: string; }
+export interface BacktestStrategyResult { strategy_id: "PRICE_STRUCTURE_BASELINE" | "ICT_LIQUIDITY_REVERSAL" | "MOMENTUM_CONTINUATION" | "M5_TREND_PULLBACK" | "LIQUIDITY_SWEEP_PROXY" | "VWAP_TICK_PROXY_MOMENTUM" | "OPENING_RANGE_BREAKOUT" | "VOLUME_PROFILE_PROXY_AUCTION" | "ORDER_FLOW_FUTURES_CONFIRMATION"; strategy_version: string; observed_signals: number; completed_trials: number; gross_wins: number; gross_losses: number; gross_points: number | null; /** Spread-adjusted only; not net P&L without commission, slippage, swap, and fill data. */ net_points: number | null; reason_codes: string[]; }
+export interface BacktestRiskScenario { scenario: string; usable_observations: number; mean_spread_adjusted_points: number | null; max_drawdown_points: number | null; longest_adverse_streak: number | null; }
+export interface BacktestRiskPartition { partition: string; observations: number; max_adverse_excursion_price: number | null; tail_state: string; scenarios: BacktestRiskScenario[]; }
+export interface BacktestRiskAnalysis { version: string; state: string; point_available: boolean; strategies: { strategy_id: string; overlap_excluded: number; boundary_excluded: number; partitions: BacktestRiskPartition[] }[]; }
+export interface Backtest extends Envelope { run_id: string | null; symbol: string | null; timeframe: "M5"; dataset_start_utc: string | null; dataset_end_utc: string | null; completed_candles: number; results: BacktestStrategyResult[]; cost_model: string; limitation: string; risk_analysis?: BacktestRiskAnalysis | null; }
 export interface BarEvent { symbol: string | null; timeframe: string; data_status: DataStatus; reason_codes: string[]; candle: Candle; }
-export interface LiveEvent { type: "quote" | "bar_update" | "bar_closed" | "provider_status" | "heartbeat"; sequence: number; observed_at_utc: string; payload: Quote | BarEvent | Envelope; }
+export interface ResearchReviewEvent { symbol: string; broker_server: string; decision_id: string; }
+export type LiveEvent = { sequence: number; observed_at_utc: string } & (
+  { type: "quote" | "bar_update" | "bar_closed" | "provider_status" | "heartbeat"; payload: Quote | BarEvent | Envelope }
+  | { type: "research_reviewed"; payload: ResearchReviewEvent }
+);
+
+export interface Research {
+  published_macro?: { context_validation?: import("./intelligence").ReferenceContext; funding_context?: import("./intelligence").FundingContext; reference_sources?: import("./intelligence").CachedReferenceSource[] } | null;
+  decision_trace?: { decision_id: string; evaluated_at_utc: string; policy_version: string; input_fingerprint: string; probability_state: "NOT_ESTABLISHED" } | null;
+}
+export interface ResearchBot { decision_id?: string | null; role?: string; dependency_ids?: string[]; }
 

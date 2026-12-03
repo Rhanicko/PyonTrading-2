@@ -2,6 +2,17 @@
 
 This is an implementation status document, not a claim of profitability.
 
+## Current implementation queue
+
+Use [the free data implementation plan](FREE_API_IMPLEMENTATION_PLAN_2026-11-22.md)
+for the next staged work and its acceptance gates. The baseline and both Fed RSS
+metadata slices are verified; contract expansion, full-text comparison and later
+provider batches remain pending. Current checkpoints are in `project-state.md`. The older
+foundation table and followups below are historical context, not fresh test
+results or permission to add paid sources, broker execution or more markets.
+
+## Earlier foundation roadmap
+
 | Phase | Scope | Current state | Release gate |
 | --- | --- | --- | --- |
 | 0 | Local setup, no-execution boundary, source contracts | Implemented | Windows launcher and local checks pass. |
@@ -15,7 +26,7 @@ This is an implementation status document, not a claim of profitability.
 | 8 | Optional Kronos forecasting lab | Disabled | Requires upstream license/API review, explicit model-weight approval, CPU benchmark and shadow-only validation. |
 | 9 | Operational handoff and quality | In progress | The remediation audit records 78 backend tests, 7 frontend unit tests, and 15 desktop/tablet/mobile browser flows; live-provider checks and staged CSS extraction remain. |
 
-## Next permitted implementation work
+## Earlier foundation followups
 
 1. Add golden fixtures for liquidity clusters, session highs/lows, FVG/OB
    mitigation, and deterministic strategy lifecycle transitions.

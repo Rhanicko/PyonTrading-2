@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { latestAutomaticSignal, newSignalAlert } from "../src/services/signalNotifications";
+import * as notifications from "../src/services/signalNotifications";
 import type { SignalHistoryEntry } from "../src/types/api";
 
 const base: SignalHistoryEntry = {
@@ -16,6 +17,17 @@ const base: SignalHistoryEntry = {
 };
 
 describe("automatic signal alerts", () => {
+  it("does not consume a new alert while quotes are unready and retries on recovery", () => {
+    const now = Date.parse("2026-11-13T01:01:00Z");
+    const waiting = notifications.signalAlertTransition([base], "auto-1", "Demo-Server", "XAUUSD", now, false);
+    expect(waiting.alert).toBeNull();
+    expect(waiting.nextCursor).toBe("auto-1");
+    const recovered = notifications.signalAlertTransition([base], waiting.nextCursor, "Demo-Server", "XAUUSD", now, true);
+    expect(recovered.alert?.signal_id).toBe("auto-2");
+    expect(recovered.nextCursor).toBe("auto-2");
+    expect(notifications.signalAlertTransition([base], recovered.nextCursor, "Demo-Server", "XAUUSD", now, true).alert).toBeNull();
+    expect(notifications.signalAlertTransition([base], waiting.nextCursor, "Demo-Server", "XAUUSD", Date.parse("2026-11-13T01:06:00Z"), true).alert).toBeNull();
+  });
   it("uses only the active broker's latest automatic signal as the notification cursor", () => {
     const manual = { ...base, signal_id: "manual-newer", signal_kind: "ON_DEMAND" as const };
     const otherBroker = { ...base, signal_id: "other", broker_server: "Other-Demo" };

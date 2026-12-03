@@ -10,5 +10,11 @@ The deterministic ensemble requires at least two agreeing completed-candle rules
 
 Paper candidates are research records, not orders or fill simulations. They preserve a contemporaneous bid/ask spread and fixed-horizon outcome label where later completed bars exist, but they do not claim commission, slippage, swaps, latency, or observed fill quality. Metrics remain `REVIEW_REQUIRED`; no model self-promotes from recent labels.
 
+Shadow candidate validation can report training-reference PSI distribution drift.
+The 0.25 threshold is an unvalidated advisory heuristic, not a live veto or a
+calibrated probability. Thin/invalid evidence remains explicitly unavailable;
+drift never fabricates P(win)=0 or changes live source/risk gates. Buffered
+chronological validation and software tests do not establish profitable signals.
+
 The paper kill switch is fail-safe local control. It can prevent new hypothetical candidate records and it is audited, but it is not an execution kill switch because PyonTrading 2 has no execution code. Any future model-promotion or order-decision workflow requires separately designed authentication, explicit human approval, rollback evidence, and a new security review.
 

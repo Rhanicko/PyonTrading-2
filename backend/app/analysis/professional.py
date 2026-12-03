@@ -35,6 +35,7 @@ from app.schemas.market import (
 
 
 M5 = timedelta(minutes=5)
+ACTIVITY_BASELINE_BARS = 864
 
 
 def _unavailable(status: DataStatus, reason: str) -> ProfessionalResearchReport:
@@ -80,7 +81,19 @@ def _relative_activity(values: list[Candle]) -> tuple[float | None, str]:
     return current.tick_volume / baseline, "SAME_UTC_TIME_OF_DAY_MEDIAN"
 
 
-def volume_momentum(values: list[Candle], snapshot: TechnicalSnapshot) -> VolumeMomentumReport:
+def _separate_activity(history: list[Candle], anchor: Candle) -> tuple[float | None, str]:
+    """A bounded, completed, as-of history; never enlarge the price VWAP window."""
+    if anchor.open_time_utc.utcoffset() is None or any(bar.completed and bar.open_time_utc.utcoffset() is None for bar in history):
+        return None, "ACTIVITY_HISTORY_INVALID"
+    prior = sorted((bar for bar in history if bar.completed and bar.open_time_utc <= anchor.open_time_utc), key=lambda bar: bar.open_time_utc)
+    if (not prior or prior[-1].open_time_utc != anchor.open_time_utc or prior[-1].tick_volume != anchor.tick_volume
+        or any(not isfinite(bar.tick_volume) or bar.tick_volume < 0 for bar in prior)
+        or any(a.open_time_utc >= b.open_time_utc for a, b in zip(prior, prior[1:]))):
+        return None, "ACTIVITY_HISTORY_INVALID"
+    return _relative_activity(prior[-ACTIVITY_BASELINE_BARS:])
+
+
+def volume_momentum(values: list[Candle], snapshot: TechnicalSnapshot, *, activity_history: list[Candle] | None = None) -> VolumeMomentumReport:
     source = _volume_source(values)
     if source == VolumeSourceCategory.UNAVAILABLE:
         return VolumeMomentumReport(data_status=DataStatus.HISTORY_INSUFFICIENT, reason_codes=["TICK_ACTIVITY_UNAVAILABLE"])
@@ -88,7 +101,7 @@ def volume_momentum(values: list[Candle], snapshot: TechnicalSnapshot) -> Volume
     if total_weight <= 0:
         return VolumeMomentumReport(data_status=DataStatus.HISTORY_INSUFFICIENT, reason_codes=["TICK_ACTIVITY_UNAVAILABLE"])
     vwap = sum(((bar.high + bar.low + bar.close) / 3) * max(bar.tick_volume, 0) for bar in values) / total_weight
-    relative_activity, activity_basis = _relative_activity(values)
+    relative_activity, activity_basis = (_relative_activity(values) if activity_history is None else _separate_activity(activity_history, values[-1]))
     current = values[-1]
     direction: str | None = None
     state: str = "OBSERVING"
@@ -134,7 +147,7 @@ def estimated_order_flow(values: list[Candle]) -> EstimatedOrderFlowReport:
 
 def volume_profile(values: list[Candle], point: float | None) -> VolumeProfileReport:
     source = _volume_source(values)
-    if source == VolumeSourceCategory.UNAVAILABLE or point is None or point <= 0:
+    if source == VolumeSourceCategory.UNAVAILABLE or point is None or not isfinite(point) or point <= 0:
         return VolumeProfileReport(data_status=DataStatus.HISTORY_INSUFFICIENT, reason_codes=["VOLUME_PROFILE_PROXY_INPUT_UNAVAILABLE"])
     # MT5 OHLC bars do not contain volume-at-price. Assigning each bar's tick
     # count to its completed close is an explicitly limited proxy, never a
@@ -323,13 +336,14 @@ def professional_research(
     market_depth: MarketDepthReport | None = None,
     cross_market_available: bool = False,
     data_quality: DataQualityReport | None = None,
+    *, activity_history: list[Candle] | None = None,
 ) -> ProfessionalResearchReport:
     """Build source-labelled research without producing order parameters."""
     values = completed_candles(candles)
     if len(values) < 60:
         return _unavailable(quote.data_status if quote.data_status != DataStatus.LIVE else DataStatus.HISTORY_INSUFFICIENT, "COMPLETED_CANDLE_HISTORY_INSUFFICIENT")
     snapshot = analyze_completed_candles(values, M5)
-    momentum = volume_momentum(values, snapshot)
+    momentum = volume_momentum(values, snapshot, activity_history=activity_history)
     sweep = liquidity_sweep(values, snapshot, quote.point)
     estimated_flow = estimated_order_flow(values)
     profile = volume_profile(values, quote.point)
@@ -347,7 +361,7 @@ def professional_research(
             reason_codes=sweep.reason_codes,
         ),
         StrategyModuleReport(
-            strategy_id="VWAP_VOLUME_MOMENTUM", strategy_version="vwap-tick-proxy-momentum-v1",
+            strategy_id="VWAP_VOLUME_MOMENTUM", strategy_version="vwap-tick-proxy-momentum-v2" if activity_history is not None else "vwap-tick-proxy-momentum-v1",
             state=momentum.state, direction=("WATCH_LONG" if momentum.direction == "BULLISH" else "WATCH_SHORT" if momentum.direction == "BEARISH" else "ABSTAIN"),
             data_sources=[momentum.source_category], summary="VWAP and participation are broker tick-activity proxies, not executed volume.",
             reason_codes=momentum.reason_codes,

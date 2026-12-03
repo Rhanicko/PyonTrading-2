@@ -164,7 +164,7 @@ const journal = { api_version: "v1", source: "PYONTRADING2", source_timestamp_ut
 const strategyJournal = { api_version: "v1", source: "PYONTRADING2_STRATEGY_JOURNAL", source_timestamp_utc: observed, observed_at_utc: observed, data_status: "LIVE", reason_codes: ["NO_ORDER_EXECUTION"], events: [] };
 const strategySettings = {
   api_version: "v1", source: "PYONTRADING2_LOCAL_STRATEGY_SETTINGS", source_timestamp_utc: observed, observed_at_utc: observed,
-  data_status: "LIVE", reason_codes: ["LOCAL_OWNER_CONFIGURATION", "NO_ORDER_EXECUTION"], symbol: "XAUUSD",
+  data_status: "LIVE", reason_codes: ["LOCAL_OWNER_CONFIGURATION", "NO_ORDER_EXECUTION"], symbol: "XAUUSD", controls_available: true,
   settings: [
     { strategy_id: "STRUCTURE_ALIGNMENT", enabled: true, updated_at_utc: null },
     { strategy_id: "MOMENTUM_ALIGNMENT", enabled: true, updated_at_utc: null },
@@ -172,6 +172,7 @@ const strategySettings = {
   ],
 };
 const signalHistory = {
+  broker_server: "MetaQuotes-Demo", symbol: "XAUUSD",
   api_version: "v1", source: "PYONTRADING2_SIGNAL_HISTORY", source_timestamp_utc: observed, observed_at_utc: observed, data_status: "LIVE", reason_codes: ["USER_REQUESTED_RESEARCH_HISTORY", "NO_ORDER_EXECUTION"],
   entries: [{ signal_id: "signal-history-1", provided_at_utc: observed, symbol: "XAUUSD", source: "PYONTRADING2_RESEARCH_SCREEN", source_timestamp_utc: observed, data_status: "LIVE", analysis_mode: "RESEARCH_SCREEN_V4_PROFESSIONAL_MODULES", decision: "NO_TRADE", market_context: "DOWNWARD_STRUCTURE", summary: "History keeps this source-labelled research result.", event_risk_state: "CLEAR", paper_status: "NOT_CREATED", input_fingerprint: "history-fingerprint", reason_codes: ["NO_ORDER_EXECUTION"] }],
 };
@@ -180,17 +181,18 @@ const localSettings = {
   dxy_symbol: null, us10y_symbol: null, wti_symbol: null, volatility_symbol: null,
 };
 const sourceCapabilities = {
-  api_version: "v1", source: "PYONTRADING2_SOURCE_SETUP", source_timestamp_utc: observed, observed_at_utc: observed, data_status: "LIVE", symbol: "XAUUSD", reason_codes: ["CAPABILITY_CHECK_ON_DEMAND", "NO_CREDENTIAL_STORAGE", "NO_ORDER_EXECUTION"],
+  api_version: "v1", source: "PYONTRADING2_SOURCE_SETUP", source_timestamp_utc: observed, observed_at_utc: observed, data_status: "LIVE", symbol: "XAUUSD", broker_server: "MetaQuotes-Demo", reason_codes: ["CAPABILITY_CHECK_ON_DEMAND", "NO_CREDENTIAL_STORAGE", "NO_ORDER_EXECUTION"],
   archives: [{ source: "MT5", broker_server: "MetaQuotes-Demo", symbol: "XAUUSD", timeframe: "M5", completed_candles: 240, first_open_utc: "2026-10-21T15:00:00Z", latest_open_utc: observed, observed_span_days: 1, readiness: "COLLECTING", reason_codes: ["ARCHIVE_WINDOW_COLLECTING"] }],
   capabilities: [
     { source_id: "MT5_TERMINAL", label: "MT5 terminal", data_status: "LIVE", state: "READY", source_category: "UNAVAILABLE", provider: "LOCAL_META_TRADER_5", summary: "Terminal available.", setup_hint: "Keep it open.", reason_codes: [] },
+    { source_id: "BROKER_QUOTE", label: "Live broker quote", data_status: "LIVE", state: "READY", source_category: "UNAVAILABLE", provider: "MT5_BROKER_TERMINAL", summary: "Fresh broker quote.", setup_hint: "Check freshness.", reason_codes: [] },
     { source_id: "BROKER_CANDLES", label: "Broker candles", data_status: "LIVE", state: "READY", source_category: "UNAVAILABLE", provider: "MT5_BROKER_TERMINAL", summary: "Candles available.", setup_hint: "Wait for completed bars.", reason_codes: [] },
     { source_id: "BROKER_TICK_ACTIVITY", label: "Broker tick activity", data_status: "LIVE", state: "READY", source_category: "BROKER_TICK_PROXY", provider: "MT5_BROKER_TERMINAL", summary: "Tick proxy only.", setup_hint: "No executed volume.", reason_codes: [] },
     { source_id: "BROKER_DEPTH", label: "Broker depth", data_status: "NOT_CONFIGURED", state: "UNAVAILABLE", source_category: "UNAVAILABLE", provider: "MT5_BROKER_TERMINAL", summary: "Depth unavailable.", setup_hint: "Broker-specific.", reason_codes: [] },
     { source_id: "USD_CALENDAR", label: "USD calendar", data_status: "LIVE", state: "READY", source_category: "UNAVAILABLE", provider: "FOREX_FACTORY_PUBLIC_WEEKLY_EXPORT", summary: "Calendar available.", setup_hint: "Informational.", reason_codes: [] },
     { source_id: "CROSS_MARKET_CONTEXT", label: "Cross-market context", data_status: "NOT_CONFIGURED", state: "ACTION_REQUIRED", source_category: "UNAVAILABLE", provider: "MT5_CONFIGURED_CONTEXT", summary: "No context symbols.", setup_hint: "Configure exact broker symbols.", reason_codes: [] },
     { source_id: "LICENSED_FUTURES_FLOW", label: "Licensed futures order flow", data_status: "NOT_CONFIGURED", state: "ACTION_REQUIRED", source_category: "UNAVAILABLE", provider: "NO_PROVIDER_CONFIGURED", summary: "No licensed futures provider is configured.", setup_hint: "Choose a provider.", reason_codes: ["NO_SYNTHETIC_ORDER_FLOW"] },
-  ],
+  ].map((item) => ({ ...item, requirement: ["MT5_TERMINAL", "BROKER_QUOTE", "BROKER_CANDLES", "USD_CALENDAR"].includes(item.source_id) ? "REQUIRED" : item.source_id === "BROKER_TICK_ACTIVITY" ? "SUPPORTING" : "OPTIONAL" })),
 };
 
 async function mockSnapshot(page: Page, values: { connection: object; quote: object; analysis: object; candles: object; research: object; liveWatch?: object; }) {
@@ -200,12 +202,33 @@ async function mockSnapshot(page: Page, values: { connection: object; quote: obj
   await page.route("**/api/analysis", (route) => route.fulfill({ json: values.analysis }));
   await page.route("**/api/candles**", (route) => route.fulfill({ json: values.candles }));
   await page.route("**/api/events?scope=today", (route) => route.fulfill({ json: events }));
+  await page.route("**/api/news/intelligence", (route) => route.fulfill({ json: {
+    ...events, source: "CALENDAR_SCENARIO_RESEARCH", calendar_source: events.source,
+    source_timestamp_utc: new Date().toISOString(), observed_at_utc: new Date().toISOString(),
+    symbol: (values.connection as typeof liveConnection).configured_symbol ?? null,
+    rule_version: "news-scenarios-v1", signal_authority: false, events: [],
+    summary: "Conditional research only", limitations: [],
+  } }));
   await page.route("**/api/signals", (route) => route.fulfill({ json: journal }));
   await page.route("**/api/signals/history", (route) => route.fulfill({ json: signalHistory }));
   await page.route("**/api/strategy-journal", (route) => route.fulfill({ json: strategyJournal }));
   await page.route("**/api/research/strategies", (route) => route.fulfill({ json: strategySettings }));
   await page.route("**/api/research", (route) => route.fulfill({ json: { ...values.research, live_research_watch: { ...(values.liveWatch ?? liveWatch), observed_at_utc: new Date().toISOString() } } }));
   await page.route("**/api/research/validation", (route) => route.fulfill({ json: validation }));
+  await page.route("**/api/research/intelligence", (route) => route.fulfill({ json: {
+    broker_server: (values.connection as typeof liveConnection).broker_server ?? null, symbol: (values.connection as typeof liveConnection).configured_symbol ?? null,
+    policy_version: "fixture-policy", observed_at_utc: observed, decision_as_of_utc: null, latest_record_id: null, latest_decision_id: null, sample_limit: 500,
+    funnel: { evaluated: 0, candidates: 0, confirmed: 0, eligible: 0, published: 0, blockers: [], vote_dependence: [] }, probability: { state: "NOT_ESTABLISHED", value: null, basis: "INDEPENDENT_LABELS_REQUIRED" }, source_contracts: [], forward_windows: [],
+  } }));
+  await page.route("**/api/research/intelligence/shadow-validation", (route) => route.fulfill({ json: {
+    broker_server: (values.connection as typeof liveConnection).broker_server ?? null,
+    symbol: (values.connection as typeof liveConnection).configured_symbol ?? null, running: false, operator_configured: false,
+    registry: { runs: 0, failed_runs: 0, registered_trials: 0, legacy_search_count: "UNKNOWN" }, latest_experiment: null,
+    shadow_status: { state: "NO_SHADOW_MODEL", prospective_forecasts: 0, latest_forecast: null },
+  } }));
+  await page.route("**/api/research/power", (route) => route.fulfill({ json: {
+    enabled: false, active: false, supported: true, power_ac: true, monitoring_active: true, state: "OFF", error: null, observed_at_utc: new Date().toISOString(),
+  } }));
   await page.route("**/api/research/operations", (route) => route.fulfill({ json: operations }));
   await page.route("**/api/sources/capabilities", (route) => route.fulfill({ json: sourceCapabilities }));
   await page.route("**/api/market/scan", (route) => route.fulfill({ json: { data_status: "HISTORY_INSUFFICIENT", observed_at_utc: observed, instruments: [], currency_strength: [], correlations: [], reason_codes: [] } }));
@@ -214,6 +237,144 @@ async function mockSnapshot(page: Page, values: { connection: object; quote: obj
     await route.fulfill({ json: settings });
   });
 }
+
+test("intelligence lab refreshes scoped evidence and verifies recorded replay", async ({ page }) => {
+  const validationModuleRequests: string[] = [];
+  page.on("request", (request) => { if (request.url().includes("/src/components/IntelligenceLab.tsx")) validationModuleRequests.push(request.url()); });
+  await page.routeWebSocket("**/ws/live", () => {});
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: unavailableAnalysis, candles: liveCandles, research: liveResearch });
+  let count = 1;
+  let anomalies = 0;
+  await page.route("**/api/research/intelligence", (route) => route.fulfill({ json: {
+    broker_server: liveConnection.broker_server, symbol: "XAUUSD", policy_version: "test-policy", observed_at_utc: new Date().toISOString(), decision_as_of_utc: observed,
+    latest_record_id: "a".repeat(64), latest_decision_id: "decision-test", sample_limit: 500,
+    monitoring: { state: "REVIEW_GAPS", latest_review_age_seconds: 30, longest_gap_seconds: 33600, cause: "NOT_INFERRED", gaps: [{ after_review_utc: "2026-11-16T14:20:00Z", before_review_utc: "2026-11-16T23:40:00Z", seconds: 33600 }] },
+    funnel: { evaluated: count, candidates: 1, confirmed: 0, eligible: 0, published: 0, publication_anomalies: anomalies, blockers: [{ code: "QUALITY", failed: 1, sole_blocker: 1 }], vote_dependence: [], ablation_mode: "OFFLINE_AVAILABILITY_ONLY", probability: null, probability_state: "NOT_ESTABLISHED", costs_state: "INCOMPLETE", limitations: [] },
+    probability: { state: "NOT_ESTABLISHED", value: null, basis: "INDEPENDENT_FORECAST_LABELS_REQUIRED" }, source_contracts: [
+      { source: "US_TREASURY_REAL_YIELDS", kind: "DAILY_REAL_YIELD_NOT_BROKER_PRICE", cadence: "DAILY_BUSINESS_DAYS", state: "READY", purpose: "SHADOW_CONTEXT_ONLY_NO_VOTES_OR_CONFIDENCE", retrieved_at_utc: observed,
+        latest_observations: [{ series_id: "TC_10YEAR", label: "10-year real yield", period: "2026-11-13", value: 1.91, units: "PERCENT_PER_ANNUM", known_at_utc: observed }] },
+      { source: "CFTC_COT", kind: "FUTURES_POSITIONING_NOT_LIVE_FLOW", cadence: "WEEKLY_LAGGED", state: "DELAYED", purpose: "SHADOW_CONTEXT_ONLY_NO_VOTES_OR_CONFIDENCE", period_age_days: 13, reason_codes: ["LATEST_PUBLISHED_PERIOD_OLD"],
+        latest_observations: [{ series_id: "GOLD_MANAGED_MONEY_NET", label: "Managed money net (long minus short)", period: "2026-11-03", value: 100000, units: "FUTURES_CONTRACTS" }] },
+      { source: "CME_GC", kind: "FUTURES_NOT_BROKER_XAUUSD", cadence: "ENTITLEMENT_DEPENDENT", state: "NOT_CONNECTED", purpose: "LICENSED_FEED_REQUIRED" },
+    ], forward_windows: [],
+  } }));
+  await page.route("**/api/research/intelligence/replay/*", (route) => route.fulfill({ json: { state: "MATCH", different_fields: [], scope: "FULL_RECORDED_POLICY_SNAPSHOT_NOT_FILLS" } }));
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Validation", exact: true })).toBeVisible();
+  expect(validationModuleRequests).toEqual([]);
+  await page.getByRole("button", { name: "Validation", exact: true }).click();
+  const lab = page.getByRole("region", { name: "Research intelligence lab" });
+  await expect(lab).toBeVisible();
+  await expect(lab).toContainText("1 evaluated");
+  await expect(lab).toContainText("Probability not established");
+  await expect(lab.getByLabel("Monitoring coverage warning")).toContainText("9h 20m");
+  await lab.locator("summary").filter({ hasText: "Source contracts and limitations" }).click();
+  await expect(lab.getByText("10-year real yield", { exact: true })).toBeVisible();
+  await expect(lab).toContainText("1.91% p.a.");
+  await expect(lab).toContainText("100,000 contracts");
+  await expect(lab).toContainText("2026-11-03");
+  await expect(lab).toContainText("13 days old");
+  await expect(lab).toContainText("Recorded context, not live prices");
+  await lab.getByRole("button", { name: "Verify latest replay" }).click();
+  await expect(lab).toContainText("MATCH");
+  count = 2;
+  anomalies = 1;
+  await lab.getByRole("button", { name: "Refresh lab" }).click();
+  await expect(lab).toContainText("2 evaluated");
+  await expect(lab.getByRole("alert")).toContainText("Publication consistency requires investigation");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("a deferred validation module failure leaves navigation usable and offers recovery", async ({ page }) => {
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  await page.route("**/src/components/IntelligenceLab.tsx", (route) => route.abort("failed"));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Validation", exact: true }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "Unable to load research intelligence" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Reload interface", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Market desk", exact: true }).click();
+  await expect(page.getByRole("navigation", { name: "Chart timeframe" })).toBeVisible();
+});
+
+test("historical coordinator control uses the operator token and keeps partial evidence explicit", async ({ page }) => {
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  let report: object | null = null;
+  let writes = 0;
+  let polls = 0;
+  await page.route("**/api/research/intelligence/shadow-validation", (route) => route.fulfill({ json: {
+    broker_server: "MetaQuotes-Demo", symbol: "XAUUSD", running: false, operator_configured: true,
+    registry: { runs: 0, registered_trials: 0, legacy_search_count: "UNKNOWN" }, latest_experiment: null,
+    latest_archive_replay: report, shadow_status: { state: "NO_SHADOW_MODEL", prospective_forecasts: 0, latest_forecast: null },
+  } }));
+  await page.route("**/api/research/intelligence/archive-replay", (route) => {
+    if (route.request().headers()["x-pyon-operator-token"] !== "test-owner") return route.fulfill({ status: 403 });
+    writes += 1;
+    report = { broker_server: "MetaQuotes-Demo", symbol: "XAUUSD", evaluated: 250, technical_candidates: 80, full_policy_eligible: 0,
+      historical_quote_missing: 250, historical_calendar_missing: 250, frozen_replays: { matched: 12, mismatched: 0, unreplayable: 0 }, cohorts: [], partitions: [] };
+    return route.fulfill({ status: 202, json: { broker_server: "MetaQuotes-Demo", symbol: "XAUUSD", job_id: "test-job", job_state: "RUNNING", progress: { stage: "HISTORICAL_COORDINATOR", completed: 1, total: 250 } } });
+  });
+  await page.route("**/api/research/intelligence/archive-replay/test-job", (route) => {
+    polls += 1;
+    return route.fulfill({ json: { broker_server: "MetaQuotes-Demo", symbol: "XAUUSD", job_id: "test-job", job_state: "COMPLETE", result: report } });
+  });
+  await page.goto("/?view=validation");
+  const workbench = page.getByRole("region", { name: "Shadow research workbench" });
+  await expect(workbench.getByRole("button", { name: "Replay historical coordinator" })).toBeDisabled();
+  await workbench.getByLabel("Research operator token").fill("test-owner");
+  await workbench.getByRole("button", { name: "Replay historical coordinator" }).click();
+  await expect(workbench).toContainText("historical coordinator 1 / 250");
+  await expect(workbench.getByLabel("Historical coordinator replay results")).toContainText("80 price-only candidates");
+  await expect(workbench).toContainText("0 complete-policy eligible");
+  expect(writes).toBe(1);
+  expect(polls).toBe(1);
+});
+
+test("keep-awake is opt-in, token-protected and shows battery suspension without claiming protection", async ({ page }) => {
+  await page.routeWebSocket("**/ws/live", () => {});
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: unavailableAnalysis, candles: liveCandles, research: liveResearch });
+  let enabled = false;
+  let onBattery = false;
+  let rejectControl = false;
+  const status = () => ({ enabled, active: enabled && !onBattery, supported: true, power_ac: !onBattery, monitoring_active: true, state: !enabled ? "OFF" : onBattery ? "ON_BATTERY" : "ACTIVE", error: null, observed_at_utc: new Date().toISOString() });
+  await page.route("**/api/research/power", (route) => route.fulfill({ json: status() }));
+  await page.route("**/api/research/power/control", async (route) => {
+    if (rejectControl) return route.fulfill({ status: 503, json: { detail: "POWER_CONTROL_FAILED" } });
+    if (route.request().headers()["x-pyon-operator-token"] !== "test-owner") return route.fulfill({ status: 403, json: { detail: "OPERATOR_TOKEN_REQUIRED" } });
+    enabled = route.request().postDataJSON().enabled;
+    await route.fulfill({ json: status() });
+  });
+  await page.goto("/?view=automation");
+  const panel = page.getByRole("region", { name: "Monitoring power protection" });
+  const checkbox = panel.getByRole("checkbox", { name: "Keep PC awake while monitoring" });
+  await expect(checkbox).not.toBeChecked();
+  await expect(checkbox).toBeDisabled();
+  await page.getByRole("article", { name: "Research monitoring controller" }).getByLabel("Local operator token", { exact: true }).fill("test-owner");
+  await checkbox.check();
+  await expect(panel).toContainText("Idle sleep protection active");
+  onBattery = true;
+  await expect(panel).toContainText("Suspended on battery", { timeout: 9_000 });
+  await expect(checkbox).toBeChecked();
+  await expect(panel).not.toContainText("Idle sleep protection active");
+  await checkbox.uncheck();
+  await expect(panel).toContainText("Protection off");
+  rejectControl = true;
+  await checkbox.click(); // A rejected mutation must roll back, not remain checked.
+  await expect(panel.getByRole("alert")).toContainText("POWER_CONTROL_FAILED");
+  await expect(checkbox).not.toBeChecked();
+  await expect(panel).toContainText("lid");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("intelligence lab failure is explicit and can recover", async ({ page }) => {
+  await page.routeWebSocket("**/ws/live", () => {});
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: unavailableAnalysis, candles: liveCandles, research: liveResearch });
+  await page.route("**/api/research/intelligence", (route) => route.fulfill({ status: 503, json: { detail: "INTELLIGENCE_TEMPORARILY_UNAVAILABLE" } }));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Validation", exact: true }).click();
+  const lab = page.getByRole("region", { name: "Research intelligence lab" });
+  await expect(lab.getByRole("alert")).toContainText("INTELLIGENCE_TEMPORARILY_UNAVAILABLE");
+  await expect(lab.getByRole("button", { name: "Refresh lab" })).toBeEnabled();
+});
 
 test("desktop market desk fits the chart, setup and support cards in the viewport", async ({ page }) => {
   await page.routeWebSocket("**/ws/live", () => {});
@@ -293,6 +454,7 @@ test("the desk keeps validation detail out of the default decision view but acce
   await expect(page.locator(".watch-bot-line")).not.toBeVisible();
   await expect(page.getByRole("button", { name: "Save review snapshot" })).toBeVisible();
   await review.locator("summary").first().click();
+  await expect(review.getByRole("region", { name: "Research across timeframes" })).toBeVisible();
   await expect(page.locator(".watch-bot-line")).toBeVisible();
   await expect(page.getByLabel("Research conditions")).toBeVisible();
   await review.locator("summary").first().focus();
@@ -344,6 +506,28 @@ test("live updates ignore quote and bar packets for another symbol", async ({ pa
   stream!.send(JSON.stringify({ type: "quote", sequence: 100, observed_at_utc: new Date().toISOString(), payload: { ...liveQuote, symbol: "EURUSD", bid: 1.12, ask: 1.13, observed_at_utc: new Date().toISOString() } }));
   await expect(page.locator(".quotes")).not.toContainText("1.12");
   await expect(page.locator(".quotes")).toContainText("4077.75");
+});
+
+test("completed review events queue behind an in-flight research refresh", async ({ page }) => {
+  let stream: import("@playwright/test").WebSocketRoute | undefined;
+  await page.routeWebSocket("**/ws/live", (socket) => { stream = socket; });
+  await mockSnapshot(page, { connection: liveConnection, quote: { ...liveQuote, observed_at_utc: new Date().toISOString() }, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  let requests = 0;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/research", async (route) => {
+    requests++;
+    if (requests === 1) await pending;
+    await route.fulfill({ json: { ...liveResearch, live_research_watch: { ...liveWatch, observed_at_utc: new Date().toISOString() } } }).catch(() => {});
+  });
+  try {
+    await page.goto("/");
+    await expect.poll(() => requests).toBe(1);
+    stream!.send(JSON.stringify({ type: "research_reviewed", sequence: 100, observed_at_utc: new Date().toISOString(), payload: { symbol: "XAUUSD", broker_server: liveConnection.broker_server, decision_id: "new-recorded-review" } }));
+    await page.waitForTimeout(150);
+    release();
+    await expect.poll(() => requests, { timeout: 2000 }).toBe(2);
+  } finally { release(); }
 });
 
 test("initial and periodic research refreshes share one in-flight request", async ({ page }) => {
@@ -486,11 +670,170 @@ test("calendar and recorded observations stay live alongside the research panel"
     market_state: "NO TRADE", evaluation_type: "DATA_OBSERVATION", strategy_version: "phase1-data-only-v1", reason_codes: ["NO_ORDER_EXECUTION"],
   }] : [] } }));
   await page.goto("/");
-  await expect(page.locator(".today-events-card h2")).toHaveText("LIVE");
+  await expect(page.locator(".news-calendar-status")).toHaveText("LIVE");
   await page.waitForTimeout(1_000);
   updated = true;
   await expect(page.locator(".today-events-card")).toContainText("Updated USD schedule", { timeout: 8_000 });
   await expect(page.locator(".journal-card")).toContainText("M5 CANDLE RECORDED");
+});
+
+async function mockReadableCalendar(page: Page, count = 3) {
+  const titles = ["FOMC Member Waller Speaks", "Revised UoM Consumer Sentiment", "Revised UoM Inflation Expectations"];
+  const scheduled = Array.from({ length: count }, (_, index) => ({
+    title: titles[index] ?? `Additional scheduled USD release ${index + 1}`, currency: "USD", impact: index ? "Medium" : "Low",
+    event_time_utc: new Date(Date.UTC(2026, 10, 20, 13, 25 + index * 10)).toISOString(),
+    event_time_manila: new Date(Date.UTC(2026, 10, 20, 13, 25 + index * 10)).toISOString(),
+    forecast: null, previous: null, actual: null, source: events.source, source_url: events.source_url,
+  }));
+  await page.routeWebSocket("**/ws/live", () => {});
+  await mockSnapshot(page, { connection: liveConnection, quote: { ...liveQuote, observed_at_utc: new Date().toISOString() }, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  await page.route("**/api/events?scope=today", (route) => route.fulfill({ json: { ...events, events: scheduled } }));
+  await page.route("**/api/news/intelligence", (route) => route.fulfill({ json: {
+    ...events, source: "CALENDAR_SCENARIO_RESEARCH", calendar_source: events.source, symbol: "XAUUSD",
+    source_timestamp_utc: new Date().toISOString(), observed_at_utc: new Date().toISOString(),
+    signal_authority: false, rule_version: "news-scenarios-v1", summary: "Conditional scenarios, not a signal.", limitations: ["Public calendar, not independently verified"],
+    events: scheduled.map((event) => ({ ...event, family: "FED", phase: "UPCOMING", direction: "UNCONFIRMED", reported_surprise: "UNAVAILABLE", volatility_watch: "POSSIBLE",
+      scenarios: [
+        { condition: "More hawkish than markets expected", gold_bias: "DOWN", mechanism: "Higher real-rate expectations can pressure gold.", confirmation: "Check the release and observed reaction." },
+        { condition: "More dovish than markets expected", gold_bias: "UP", mechanism: "Lower real-rate expectations can support gold.", confirmation: "Check the release and observed reaction." },
+        { condition: "Unchanged, mixed or already priced in", gold_bias: "MIXED", mechanism: "Direction remains unknown.", confirmation: "Check observed reaction." },
+      ],
+      reaction: { state: "UNAVAILABLE", source: "MT5_COMPLETED_M5", data_status: "NOT_CONFIGURED", direction: null, change_percent: null, baseline_price: null, baseline_time_utc: null, through_utc: null, completed_bars: 0, max_bar_range_ratio: null, volatility: "UNAVAILABLE", reason_codes: [] },
+      overlapping_events: [], missing_evidence: ["Actual value not reported"], references: [], reason_codes: [],
+    })),
+  } }));
+}
+
+test("calendar support panel has readable rows and fits its analysis without outer scrolling", async ({ page }) => {
+  await mockReadableCalendar(page);
+  for (const viewport of [{ width: 1280, height: 720 }, { width: 1366, height: 768 }, { width: 1920, height: 1080 }]) {
+    await page.setViewportSize(viewport);
+    await page.goto("/");
+    const panel = page.locator(".today-events-card");
+    const eventList = panel.getByRole("list", { name: "Recent and upcoming USD events" });
+    await expect(eventList.getByRole("button").first()).toContainText("FOMC Member Waller Speaks");
+    await expect(panel.getByRole("region", { name: "Inline news analysis" })).toContainText("Conditional research, not a signal");
+    const measurements = await panel.evaluate((element) => {
+      const row = element.querySelector(".calendar-event")!;
+      const preview = element.querySelector(".news-inline-preview")!;
+      return { outerOverflow: element.scrollHeight - element.clientHeight,
+        rowHeight: row.getBoundingClientRect().height,
+        titleFont: parseFloat(getComputedStyle(row.querySelector("strong")!).fontSize),
+        scenarioFont: parseFloat(getComputedStyle(preview.querySelector(".news-inline-scenarios li")!).fontSize),
+        previewOverflow: preview.scrollHeight - preview.clientHeight };
+    });
+    expect(measurements.titleFont).toBeGreaterThanOrEqual(13);
+    expect(measurements.scenarioFont).toBeGreaterThanOrEqual(12);
+    expect(measurements.rowHeight).toBeGreaterThanOrEqual(30);
+    expect(measurements.outerOverflow).toBeLessThanOrEqual(1);
+    expect(measurements.previewOverflow).toBeLessThanOrEqual(1);
+    await expect(panel).toBeInViewport({ ratio: 1 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
+  }
+});
+
+test("calendar selection and full analysis stay usable with many events and narrow screens", async ({ page }) => {
+  await mockReadableCalendar(page, 8);
+  await page.goto("/");
+  const list = page.getByRole("list", { name: "Recent and upcoming USD events" });
+  await expect(list.getByRole("button")).toHaveCount(8);
+  const last = list.getByRole("button").last();
+  await last.scrollIntoViewIfNeeded();
+  await last.click();
+  await expect(page.getByRole("region", { name: "Inline news analysis" })).toContainText("Additional scheduled USD release 8");
+  await expect(last).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "News intelligence" }).click();
+  const dialog = page.getByRole("dialog", { name: "News intelligence" });
+  await expect(dialog).toContainText("Additional scheduled USD release 8");
+  await expect(dialog).toContainText("Scenarios, not a signal");
+  await page.getByRole("button", { name: "Close news intelligence" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(page.viewportSize()!.width);
+});
+
+async function mockNewsConfirmation(page: Page) {
+  await mockReadableCalendar(page);
+  const at = new Date(Date.now() - 3 * 60_000).toISOString();
+  const selected = {
+    title: "Building Permits", currency: "USD", impact: "Medium", event_time_utc: at, event_time_manila: at,
+    forecast: "1.5M", previous: "1.4M", actual: null, source: events.source, source_url: events.source_url,
+    family: "HOUSING", phase: "AWAITING_ACTUAL", direction: "UNCONFIRMED", reported_surprise: "UNAVAILABLE", volatility_watch: "POSSIBLE",
+    scenarios: [], overlapping_events: [], missing_evidence: ["Official actual unavailable"], references: [], reason_codes: [],
+    reaction: { state: "UNAVAILABLE", source: "MT5_COMPLETED_M5", data_status: "LIVE", direction: null, change_percent: null,
+      baseline_price: null, baseline_time_utc: null, through_utc: null, completed_bars: 0, max_bar_range_ratio: null,
+      mean_pre_range: null, move_in_pre_ranges: null, directional_closes: 0, volatility: "UNAVAILABLE", reason_codes: [] },
+    early_reaction: { state: "OBSERVED", source: "MT5_COMPLETED_M1", data_status: "LIVE", direction: "DOWN", change_percent: -0.12,
+      baseline_price: 4000, baseline_time_utc: at, through_utc: new Date().toISOString(), completed_bars: 3,
+      max_bar_range_ratio: 2, mean_pre_range: 4, move_in_pre_ranges: 1.2, directional_closes: 3, volatility: "ELEVATED", reason_codes: ["NOT_CAUSAL_ATTRIBUTION"] },
+    surprise_calculation: { actual: null, forecast: null, delta: null, units: null },
+    confirmation: { stage: "EARLY_REACTION", evidence_level: "PARTIAL", price_direction: "DOWN", source_agreement: "UNAVAILABLE",
+      scenario_alignment: "UNAVAILABLE", next_check_at_utc: null, summary: "Early completed-M1 observation; noisy and reversible.", reason_codes: [],
+      checks: [{ key: "official", label: "Official published cross-check", state: "UNAVAILABLE", detail: "No verified official actual.", source: "NO_OFFICIAL_RELEASE_FEED", source_url: null }] },
+  };
+  const payload = { ...events, data_status: "LIVE", source: "CALENDAR_SCENARIO_RESEARCH", calendar_source: events.source,
+    symbol: "XAUUSD", broker_server: liveConnection.broker_server, signal_authority: false, rule_version: "news-scenarios-v2",
+    summary: "Observations, not a probability.", limitations: ["Not a signal"], events: [selected] };
+  await page.route("**/api/events?scope=today", (route) => route.fulfill({ json: { ...events, events: [selected] } }));
+  await page.route("**/api/news/intelligence", (route) => route.fulfill({ json: {
+    ...payload, observed_at_utc: new Date().toISOString(), source_timestamp_utc: new Date().toISOString(),
+  } }));
+  return payload;
+}
+
+test("news early results and source conflicts refresh together in the panel and full analysis", async ({ page }) => {
+  const payload = await mockNewsConfirmation(page);
+  await page.goto("/");
+  const preview = page.getByRole("region", { name: "Inline news analysis" });
+  await expect(preview).toContainText("Early reaction");
+  await expect(preview).toContainText("M1 DOWN -0.120%");
+  await expect(preview).toContainText("M5 pending");
+  await page.getByRole("button", { name: "News intelligence" }).click();
+  const dialog = page.getByRole("dialog", { name: "News intelligence" });
+  await expect(dialog).toContainText("No verified official actual");
+  await expect(dialog).toContainText("not independent");
+  payload.events[0].confirmation.stage = "MIXED_EVIDENCE";
+  payload.events[0].confirmation.source_agreement = "CONFLICT";
+  payload.events[0].confirmation.summary = "Public and official values differ. Revision or source conflict.";
+  await page.getByRole("button", { name: "Refresh evidence" }).click();
+  await expect(dialog).toContainText("Mixed evidence");
+  await expect(dialog).toContainText("Revision or source conflict");
+  await page.getByRole("button", { name: "Close news intelligence" }).click();
+  await expect(preview).toContainText("Official/public value conflict");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(page.viewportSize()!.width);
+});
+
+test("news calculations are hidden when a refreshed response belongs to another broker", async ({ page }) => {
+  const payload = await mockNewsConfirmation(page);
+  await page.goto("/");
+  const preview = page.getByRole("region", { name: "Inline news analysis" });
+  await expect(preview).toContainText("Early reaction");
+  await page.getByRole("button", { name: "News intelligence" }).click();
+  payload.broker_server = "Different-Demo";
+  await page.getByRole("button", { name: "Refresh evidence" }).click();
+  const dialog = page.getByRole("dialog", { name: "News intelligence" });
+  await expect(dialog).toContainText("Analysis unverified");
+  await expect(dialog).not.toContainText("M1 DOWN -0.120%");
+  await page.getByRole("button", { name: "Close news intelligence" }).click();
+  await expect(preview).toContainText("Analysis unverified");
+});
+
+test("released news stays selected and visible when the upcoming calendar advances", async ({ page }) => {
+  const payload = await mockNewsConfirmation(page);
+  const recent = payload.events[0];
+  await page.goto("/");
+  const preview = page.getByRole("region", { name: "Inline news analysis" });
+  await expect(preview).toContainText("Building Permits");
+  const upcoming = { ...recent, title: "Next scheduled USD release", phase: "UPCOMING", event_time_utc: new Date(Date.now() + 3_600_000).toISOString(),
+    confirmation: { ...recent.confirmation, stage: "BEFORE_RELEASE" } };
+  payload.events.push(upcoming);
+  await page.route("**/api/events?scope=today", (route) => route.fulfill({ json: { ...events, events: [upcoming] } }));
+  await page.getByRole("button", { name: "News intelligence" }).click();
+  await page.getByRole("button", { name: "Refresh evidence" }).click();
+  await page.getByRole("button", { name: "Close news intelligence" }).click();
+  await expect(page.locator(".calendar-event-list")).toContainText("Next scheduled USD release", { timeout: 12_000 });
+  await expect(page.locator(".calendar-event-list")).toContainText("Building Permits");
+  await expect(preview).toContainText("Building Permits");
+  await expect(preview).toContainText("Early reaction");
 });
 
 test("a connection change retries immediately after discarding an in-flight old review", async ({ page }) => {
@@ -539,7 +882,72 @@ test("clearly blocks market analysis when MT5 is disconnected", async ({ page },
   await capturePhaseZeroBaseline(page, testInfo.project.name, "disconnected-market-desk");
 });
 
-test("research automation controller pauses and resumes the background worker", async ({ page }) => {
+test("signal-only pages never request broker-account data and retain analyst monitoring", async ({ page }) => {
+  await page.routeWebSocket("**/ws/live", () => {});
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  const accountRequests: string[] = [];
+  page.on("request", (request) => { if (request.url().includes("/api/hfm/")) accountRequests.push(request.url()); });
+  await page.goto("/");
+  const navigation = page.getByRole("navigation", { name: "Workstation sections" });
+  await expect(navigation.getByRole("button", { name: "Monitoring", exact: true })).toBeVisible();
+  await expect(navigation.getByRole("button", { name: "Automation", exact: true })).toHaveCount(0);
+  for (const label of ["Monitoring", "Sources & rules", "Research network", "History", "Validation"]) {
+    await navigation.getByRole("button", { name: label, exact: true }).click();
+    await expect(page.getByLabel("HFM account connection")).toHaveCount(0);
+    await expect(page.getByLabel("HFM account funds")).toHaveCount(0);
+    await expect(page.getByLabel("Account type to use")).toHaveCount(0);
+  }
+  await page.goto("/?view=automation");
+  await expect(navigation.getByRole("button", { name: "Monitoring", exact: true })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByLabel("Research monitoring controller")).toBeVisible();
+  expect(accountRequests).toEqual([]);
+});
+
+test("every workspace uses the viewport width with reachable content and no horizontal page overflow", async ({ page }) => {
+  const viewportWidth = test.info().project.name === "mobile-chrome" ? 375 : 1920;
+  await page.setViewportSize({ width: viewportWidth, height: 1080 });
+  await page.routeWebSocket("**/ws/live", () => {});
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  await page.goto("/");
+  for (const label of ["Market desk", "Research network", "Monitoring", "Validation", "History", "Sources & rules"]) {
+    await page.getByRole("navigation", { name: "Workstation sections" }).getByRole("button", { name: label, exact: true }).click();
+    if (label === "Validation") await expect(page.getByRole("heading", { name: "BROKER TICK PROXY", exact: true })).toBeVisible();
+    const layout = await page.locator(".workspace-content").evaluate((element) => {
+      const box = element.getBoundingClientRect();
+      const panels = [...element.querySelectorAll<HTMLElement>(".panel")].filter((panel) => panel.getBoundingClientRect().width > 0);
+      return { width: box.width, right: Math.max(...panels.map((panel) => panel.getBoundingClientRect().right)), overflow: document.documentElement.scrollWidth > innerWidth, viewport: innerWidth };
+    });
+    expect(layout.width).toBeGreaterThan(viewportWidth - 70);
+    expect(layout.right).toBeGreaterThan(viewportWidth - 70);
+    expect(layout.viewport).toBe(viewportWidth);
+    expect(layout.overflow).toBe(false);
+  }
+});
+
+test("monitoring controls stay above the fold and support keyboard submission on a standard PC", async ({ page }) => {
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await page.routeWebSocket("**/ws/live", () => {});
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  let enabled = true;
+  const status = () => ({ state: enabled ? "RUNNING" : "PAUSED", enabled, symbol: "XAUUSD", last_cycle_at_utc: new Date().toISOString(), last_error: null });
+  await page.route("**/api/research/pipeline", (route) => route.fulfill({ json: status() }));
+  await page.route("**/api/research/pipeline/control", (route) => {
+    if (route.request().headers()["x-pyon-operator-token"] !== "test-owner") return route.fulfill({ status: 403 });
+    enabled = route.request().postDataJSON().enabled;
+    return route.fulfill({ json: status() });
+  });
+  await page.goto("/?view=monitoring");
+  const controller = page.getByLabel("Research monitoring controller");
+  await expect(controller).toContainText("Research running");
+  const token = controller.getByLabel("Local operator token");
+  const box = await token.boundingBox();
+  expect(box!.y + box!.height).toBeLessThan(768);
+  await token.fill("test-owner");
+  await token.press("Enter");
+  await expect(controller).toContainText("Research paused");
+});
+
+test("research monitoring controller pauses and resumes the background worker", async ({ page }) => {
   await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
   await page.route("**/api/hfm/account/status", (route) => route.fulfill({ json: {
     api_version: "v1", source: "MT5_HFM_ACCOUNT", source_timestamp_utc: null, observed_at_utc: observed,
@@ -562,8 +970,8 @@ test("research automation controller pauses and resumes the background worker", 
   });
 
   await page.goto("/");
-  await page.getByRole("button", { name: "Automation" }).click();
-  const controller = page.getByLabel("Research automation controller");
+  await page.getByRole("button", { name: "Monitoring" }).click();
+  const controller = page.getByLabel("Research monitoring controller");
   await expect(controller).toContainText("Research running");
   await controller.getByRole("button", { name: "Pause research" }).click();
   await expect(controller.getByRole("alert")).toContainText("OPERATOR_TOKEN_REQUIRED");
@@ -575,8 +983,33 @@ test("research automation controller pauses and resumes the background worker", 
   await expect(controller).toContainText("Research paused");
   await controller.getByRole("button", { name: "Resume research" }).click();
   await expect(controller).toContainText("Research running");
-  await expect(page.getByText("Broker order automation is unavailable in this version.")).toBeVisible();
-  await expect(page.getByText("Not verified", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Signal analysis workflow")).toBeVisible();
+  await expect(page.getByLabel("Signal analysis workflow")).toContainText("No trading accounts");
+});
+
+test("research network distinguishes optional limitations from worker health and updates without reloading", async ({ page }) => {
+  const botTime = new Date().toISOString();
+  const bots = [...liveResearch.bots.map((bot) => ({ ...bot, updated_at_utc: botTime })),
+    { ...liveResearch.bots[0], bot_id: "order_flow", label: "Order-flow analyst", state: "BLOCKED", source: "LICENSED_FUTURES_PROVIDER_REQUIRED", updated_at_utc: botTime }];
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: { ...liveResearch, bots } });
+  let state = "RUNNING";
+  await page.route("**/api/research/pipeline", (route) => route.fulfill({ json: {
+    state, enabled: state === "RUNNING", symbol: "XAUUSD", last_cycle_at_utc: new Date().toISOString(), last_error: null,
+  } }));
+  await page.goto("/?view=research");
+  const health = page.getByRole("status", { name: "Research worker health" });
+  await expect(health).toContainText("Background research running");
+  const network = page.getByLabel("Connected research bots");
+  await expect(network.getByText("Proxy only", { exact: true })).toBeVisible();
+  await expect(network.getByText("Setup needed", { exact: true })).toBeVisible();
+  await network.locator("details").filter({ hasText: "Order-flow analyst" }).locator("summary").click();
+  await expect(network).toContainText("Genuine executed flow is unavailable");
+  state = "PAUSED";
+  await expect(health).toContainText("Research paused", { timeout: 9_000 });
+  await expect(network.getByText("Last evaluation", { exact: true }).first()).toBeVisible();
+  await network.locator("details").filter({ hasText: "Cross-market context" }).locator("summary").click();
+  await network.getByRole("button", { name: "Configure context sources" }).click();
+  await expect(page.getByRole("heading", { name: "Sources & rules", exact: true })).toBeVisible();
 });
 
 test("research health separates a live quote from lagging completed-bar decisions", async ({ page }) => {
@@ -594,7 +1027,7 @@ test("research health separates a live quote from lagging completed-bar decision
   } }));
 
   await page.goto("/");
-  await page.getByRole("button", { name: "Automation" }).click();
+  await page.getByRole("button", { name: "Monitoring" }).click();
   const health = page.getByLabel("Research coverage");
   await expect(health).toContainText("Quote live");
   await expect(health).toContainText("Worker error");
@@ -626,11 +1059,11 @@ test("closed market does not present an old research snapshot as a live quote or
   await expect(page.locator(".chart-footer .forming")).toContainText("LAST M5 BAR");
   const watch = page.getByLabel("Automatic live research watch");
   await expect(watch.locator(".live-watch-metrics article").filter({ hasText: "Data quality" })).toContainText("BLOCK");
-  await expect(page.locator(".status-block")).toContainText("MARKET_CLOSED");
+  await expect(page.locator(".status-block")).toContainText("MARKET CLOSED");
   await watch.getByRole("group", { name: "Detailed research review" }).locator("summary").first().click();
   await expect(watch.locator(".watch-bot-line")).toContainText("Quote MARKET CLOSED");
   await expect(watch.locator(".live-watch-metrics article").filter({ hasText: "Next review" })).toContainText("Awaiting market");
-  await page.getByRole("button", { name: "Automation" }).click();
+  await page.getByRole("button", { name: "Monitoring" }).click();
   await expect(page.getByLabel("Research coverage")).toContainText("Awaiting market");
 });
 
@@ -689,53 +1122,25 @@ test("full archive validation keeps chronological results separate from profit c
   await expect(panel).toContainText("not net profit");
 });
 
-test("shows only token-protected, verified HFM USD funds and clears them when unavailable", async ({ page }) => {
-  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
-  let verified = true;
-  await page.route("**/api/hfm/account/financials", (route) => {
-    if (route.request().headers()["x-pyon-operator-token"] !== "owner-token") {
-      return route.fulfill({ status: 403, json: { detail: { reason_codes: ["OPERATOR_TOKEN_REQUIRED"] } } });
-    }
-    return route.fulfill({ json: {
-      api_version: "v1", source: "MT5_HFM_ACCOUNT", source_timestamp_utc: null, observed_at_utc: new Date().toISOString(),
-      data_status: verified ? "LIVE" : "SOURCE_ERROR", reason_codes: verified ? [] : ["HFM_BROKER_NOT_VERIFIED"],
-      account_mode: verified ? "DEMO" : "UNKNOWN", broker_server: verified ? "HFMarketsGlobal-Demo" : null,
-      account_id_suffix: verified ? "5678" : null, currency: verified ? "USD" : null,
-      balance: verified ? 10000.25 : null, equity: verified ? 10012.5 : null,
-    } });
-  });
-
-  await page.goto("/");
-  await page.getByRole("button", { name: "Automation" }).click();
-  const funds = page.getByLabel("HFM account funds");
-  await expect(funds).toContainText("Enter operator token");
-  await expect(funds).not.toContainText("10,000.25");
-  await page.getByLabel("Research automation controller").getByLabel("Local operator token").fill("owner-token");
-  await expect(funds).toContainText(/USD\s*10,000\.25/);
-  await expect(funds).toContainText(/USD\s*10,012\.50/);
-  verified = false;
-  await expect(funds).toContainText("HFM_BROKER_NOT_VERIFIED", { timeout: 8_000 });
-  await expect(funds).not.toContainText("10,000.25");
-});
 
 test("stopped research worker cannot be falsely resumed by a toggle", async ({ page }) => {
   await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
   await page.route("**/api/research/pipeline", (route) => route.fulfill({ json: { state: "STOPPED", enabled: true, last_cycle_at_utc: null, last_error: "WORKER_FAILED", symbol: "XAUUSD" } }));
 
   await page.goto("/");
-  await page.getByRole("button", { name: "Automation" }).click();
-  const controller = page.getByLabel("Research automation controller");
+  await page.getByRole("button", { name: "Monitoring" }).click();
+  const controller = page.getByLabel("Research monitoring controller");
   await expect(controller).toContainText("Worker stopped");
   await expect(controller.getByRole("button", { name: "Restart app to recover worker" })).toBeDisabled();
 });
 
-test("automation cost status remains readable at a 1024px viewport", async ({ page }) => {
+test("monitoring cost status remains readable at a 1024px viewport", async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 768 });
   await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
   await page.route("**/api/research/pipeline", (route) => route.fulfill({ json: { state: "RUNNING", enabled: true, last_cycle_at_utc: observed, last_error: null, symbol: "XAUUSD" } }));
 
   await page.goto("/");
-  await page.getByRole("button", { name: "Automation" }).click();
+  await page.getByRole("button", { name: "Monitoring" }).click();
   const costs = page.getByText("COSTS INCOMPLETE", { exact: true });
   await expect(costs).toBeVisible();
   expect(await costs.evaluate((element) => element.getBoundingClientRect().height)).toBeLessThanOrEqual(36);
@@ -743,12 +1148,15 @@ test("automation cost status remains readable at a 1024px viewport", async ({ pa
 
 test("keeps critical market data visible when the calendar refresh fails", async ({ page }) => {
   await mockSnapshot(page, { connection: liveConnection, quote: { ...liveQuote, observed_at_utc: new Date().toISOString() }, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  // This case needs a continuously fresh broker feed, not a fixture that ages
+  // while the browser starts. Freshness/expiry behavior has separate coverage.
+  await page.route("**/api/quote", (route) => route.fulfill({ json: { ...liveQuote, observed_at_utc: new Date().toISOString() } }));
   await page.route("**/api/events?scope=today", (route) => route.fulfill({ status: 503, json: { detail: "CALENDAR_UPSTREAM_UNAVAILABLE" } }));
 
   await page.goto("/");
 
   await expect(page.getByText("4077.75", { exact: true })).toBeVisible();
-  await expect(page.getByText("M5 broker-candle data · 0 completed · 1 forming")).toBeVisible();
+  await expect(page.locator(".chart-title")).toHaveAttribute("title", "M5 broker-candle data · 0 completed · 1 forming");
   await expect(page.getByText("Calendar refresh issue: CALENDAR_UPSTREAM_UNAVAILABLE")).toBeVisible();
   await expect(page.getByText("Unable to refresh broker data", { exact: false })).toHaveCount(0);
 });
@@ -776,7 +1184,7 @@ test("renders live research bots and a no-execution market review", async ({ pag
 
   await capturePhaseZeroBaseline(page, testInfo.project.name, "market-desk");
 
-  await expect(page.getByText("M5 broker-candle data · 0 completed · 1 forming")).toBeVisible();
+  await expect(page.locator(".chart-title")).toHaveAttribute("title", "M5 broker-candle data · 0 completed · 1 forming");
   await expect(page.getByText("FORMING M5 · 10:55:00 UTC")).toBeVisible();
 
   await expect(page.getByLabel("Automatic live research watch")).toBeVisible();
@@ -792,11 +1200,11 @@ test("renders live research bots and a no-execution market review", async ({ pag
   await expect(page.getByLabel("Automatic live research watch").getByText("Direction", { exact: true })).toHaveCount(0);
   await expect(page.getByLabel("Automatic live research watch").getByText("Research boundary", { exact: true })).toHaveCount(0);
   await expect(page.getByText("DATA HEALTH", { exact: true })).toHaveCount(0);
-  await expect(page.locator(".chart-context-line")).not.toContainText("Research:");
+  await expect(page.locator(".chart-title")).not.toHaveAttribute("title", /Research:/);
   await expect(page.getByRole("button", { name: "Save review snapshot" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Reset chart view" })).toBeVisible();
   await page.getByRole("button", { name: "Reset chart view" }).click();
-  await expect(page.getByText("View research network")).toBeVisible();
+  await expect(page.getByRole("button", { name: "View research network", exact: false })).toBeVisible();
   await page.locator(".chart-options summary").click();
   await expect(page.getByRole("button", { name: "EMA 20 / 60" })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("button", { name: "Tick activity" })).toHaveAttribute("aria-pressed", "true");
@@ -818,7 +1226,7 @@ test("renders live research bots and a no-execution market review", async ({ pag
     await page.getByRole("button", { name: "Close" }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await page.getByRole("button", { name: "Sources & rules" }).click();
-    await expect(page.getByText("Verify research sources")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Required & optional sources" })).toBeVisible();
     await capturePhaseZeroBaseline(page, testInfo.project.name, "sources-rules");
     await page.getByRole("button", { name: "History" }).click();
     await expect(page.getByRole("heading", { name: "History", exact: true })).toBeVisible();
@@ -831,13 +1239,15 @@ test("renders live research bots and a no-execution market review", async ({ pag
   }
 
   await page.getByRole("button", { name: "Sources & rules" }).click();
-  await expect(page.getByText("Verify research sources")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Required & optional sources" })).toBeVisible();
   await expect(page.getByText("Local rule enablement")).toBeVisible();
   await page.getByRole("button", { name: "Check sources" }).click();
+  await page.locator(".optional-sources > summary").click();
   await expect(page.getByText("Licensed futures order flow")).toBeVisible();
   await expect(page.getByText("NO PROVIDER CONFIGURED")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Configure exact MT5 context symbols" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Disable" }).first()).toBeVisible();
+  await page.locator(".context-setup-card summary").click();
   await page.getByLabel("Volatility index or proxy").fill("VIXY");
   await page.getByRole("button", { name: "Save context" }).click();
   await expect(page.getByLabel("Volatility index or proxy")).toHaveValue("VIXY");
@@ -888,130 +1298,151 @@ test("labels ready source capabilities without an unavailable data category", as
   await expect(tickCapability).toContainText("BROKER TICK PROXY");
 });
 
-test("shows optional demo binding separately from a connected HFM demo account", async ({ page }) => {
+test("source settings separate required checks from optional feeds without implying signal approval", async ({ page }) => {
   await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
-  await page.route("**/api/hfm/account/status", (route) => route.fulfill({ json: {
-    api_version: "v1", source: "MT5_HFM_ACCOUNT", source_timestamp_utc: null, observed_at_utc: observed,
-    data_status: "LIVE", reason_codes: [], connected: true,
-    account_mode: "DEMO", broker_server: "HFMarketsGlobal-Demo", configured_symbol: "XAUUSD",
-  } }));
-  await page.route("**/api/hfm/demo/status", (route) => route.fulfill({ json: {
-    api_version: "v1", source: "MT5_HFM_DEMO", source_timestamp_utc: null, observed_at_utc: observed,
-    data_status: "LIVE", reason_codes: ["DEMO_ACCOUNT_BINDING_NOT_CONFIGURED"], ready: false,
-    account_mode: "DEMO", broker_server: "HFMarketsGlobal-Demo", configured_symbol: "XAUUSD",
-  } }));
-
-  await page.goto("/");
-  await page.getByRole("button", { name: "Sources & rules" }).click();
-
-  const demoCard = page.getByLabel("HFM account connection");
-  await expect(demoCard).toContainText("HFM DEMO CONNECTED");
-  await expect(demoCard).toContainText("Optional demo safety binding: not verified");
-  await expect(demoCard).toContainText("Set PYON_HFM_DEMO_LOGIN");
+  await page.goto("/?view=settings");
+  const required = page.getByRole("region", { name: "Required sources" });
+  await expect(required.locator("li")).toHaveCount(4);
+  await expect(required).toContainText("Live broker quote");
+  await expect(page.locator(".source-setup-card")).toContainText("not signal approval");
+  await expect(page.getByText("Licensed futures order flow", { exact: true })).toBeHidden();
+  await page.getByText("Optional research sources", { exact: false }).first().click();
+  const optional = page.getByRole("region", { name: "Optional source diagnostics" });
+  await expect(optional).toContainText("Licensed futures order flow");
+  await expect(optional).not.toContainText("ACTION REQUIRED");
+  await expect(page.locator(".strategy-controls-card")).toContainText("At least two enabled rules");
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
+  expect(overflow).toBe(false);
+  if ((page.viewportSize()?.width ?? 0) >= 768) {
+    const rules = await page.locator(".strategy-controls-card").boundingBox();
+    const context = await page.locator(".context-setup-card").boundingBox();
+    expect(context!.y - rules!.y - rules!.height).toBeLessThanOrEqual(20);
+  }
 });
 
-test("automatically detects an HFM sign-in while Sources & rules stays open", async ({ page }) => {
+test("source-check failures stay in the source card and recover on retry", async ({ page }) => {
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  let failing = true;
+  await page.route("**/api/sources/capabilities", (route) => failing
+    ? route.fulfill({ status: 503, json: { detail: "Source check unavailable" } })
+    : route.fulfill({ json: sourceCapabilities }));
+  await page.goto("/?view=settings");
+  const panel = page.locator(".source-setup-card");
+  await expect(panel.getByRole("alert")).toContainText("Source check unavailable");
+  await expect(page.locator(".error-strip")).toHaveCount(0);
+  failing = false;
+  await panel.getByRole("button", { name: "Check sources" }).click();
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Required sources" }).locator("li")).toHaveCount(4);
+});
+
+test("source checks refresh on the settings page without erasing an unsaved context draft", async ({ page }) => {
   await page.clock.install();
   await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
-  let checks = 0;
-  await page.route("**/api/hfm/account/status", (route) => route.fulfill({ json: {
-    api_version: "v1", source: "MT5_HFM_ACCOUNT", source_timestamp_utc: null, observed_at_utc: observed,
-    data_status: checks++ === 0 ? "SOURCE_ERROR" : "LIVE",
-    reason_codes: checks === 1 ? ["HFM_BROKER_NOT_VERIFIED"] : [],
-    connected: checks > 1, account_mode: "DEMO",
-    broker_server: checks === 1 ? "MetaQuotes-Demo" : "HFMarketsGlobal-Demo",
-    configured_symbol: "XAUUSD",
-  } }));
-  await page.route("**/api/hfm/demo/status", (route) => route.fulfill({ json: {
-    api_version: "v1", source: "MT5_HFM_DEMO", source_timestamp_utc: null, observed_at_utc: observed,
-    data_status: "LIVE", reason_codes: ["DEMO_ACCOUNT_BINDING_NOT_CONFIGURED"], ready: false,
-    account_mode: "DEMO", broker_server: "HFMarketsGlobal-Demo", configured_symbol: "XAUUSD",
-  } }));
-
-  await page.goto("/");
-  await page.getByRole("button", { name: "Sources & rules" }).click();
-  const card = page.getByLabel("HFM account connection");
-  await expect(card).toContainText("not verified as HFM");
-  await page.clock.fastForward(10_000);
-  await expect(card).toContainText("HFM DEMO CONNECTED");
-  await expect(card).toContainText("HFMarketsGlobal-Demo");
+  let reads = 0;
+  await page.route("**/api/sources/capabilities", (route) => { reads++; return route.fulfill({ json: sourceCapabilities }); });
+  await page.goto("/?view=settings");
+  await expect(page.getByRole("region", { name: "Required sources" }).locator("li")).toHaveCount(4);
+  const before = reads;
+  await page.locator(".context-setup-card summary").click();
+  await page.getByLabel("Dollar index").fill("unsaved.exact");
+  await page.clock.fastForward(30_001);
+  await expect.poll(() => reads).toBeGreaterThan(before);
+  await expect(page.getByLabel("Dollar index")).toHaveValue("unsaved.exact");
+  await page.getByRole("button", { name: "Market desk", exact: true }).click();
+  const after = reads;
+  await page.clock.fastForward(30_001);
+  expect(reads).toBe(after);
 });
 
-test("shows a real HFM account without an irrelevant demo readiness warning", async ({ page }) => {
+test("unconfigured operator controls are explained and unavailable settings cannot be overwritten", async ({ page }) => {
   await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
-  await page.route("**/api/hfm/account/status", (route) => route.fulfill({ json: {
-    api_version: "v1", source: "MT5_HFM_ACCOUNT", source_timestamp_utc: null, observed_at_utc: observed,
-    data_status: "LIVE", reason_codes: [], connected: true,
-    account_mode: "LIVE", broker_server: "HFMarketsGlobal-Live1", configured_symbol: "XAUUSD",
-  } }));
-
-  await page.goto("/");
-  await page.getByRole("button", { name: "Sources & rules" }).click();
-  const card = page.getByLabel("HFM account connection");
-  await expect(card).toContainText("HFM LIVE CONNECTED");
-  await expect(card).not.toContainText("Demo trading readiness");
+  await page.route("**/api/research/strategies", (route) => route.fulfill({ json: { ...strategySettings, controls_available: false } }));
+  await page.route("**/api/settings", (route) => route.fulfill({ status: 503, json: { detail: "Settings read unavailable" } }));
+  await page.goto("/?view=settings");
+  const rules = page.locator(".strategy-controls-card");
+  await expect(rules).toContainText("configure-research-access.py");
+  await expect(rules.getByRole("button", { name: "Disable", exact: true }).first()).toBeDisabled();
+  await page.locator(".context-setup-card summary").click();
+  await expect(page.locator(".context-setup-card").getByRole("alert")).toContainText("Settings read unavailable");
+  await expect(page.getByRole("button", { name: "Save context" })).toBeDisabled();
 });
 
-test("lets the user choose a target account type and identifies a mismatch with active MT5", async ({ page }) => {
+test("slow validation cannot hold rule controls or context settings in a loading state", async ({ page }) => {
   await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
-  await page.route("**/api/hfm/account/status", (route) => route.fulfill({ json: {
-    api_version: "v1", source: "MT5_HFM_ACCOUNT", source_timestamp_utc: null, observed_at_utc: observed,
-    data_status: "LIVE", reason_codes: [], connected: true,
-    account_mode: "DEMO", broker_server: "HFMarketsGlobal-Demo", account_id_suffix: "5678", configured_symbol: "XAUUSD",
-  } }));
-  await page.route("**/api/hfm/demo/status", (route) => route.fulfill({ json: {
-    api_version: "v1", source: "MT5_HFM_DEMO", source_timestamp_utc: null, observed_at_utc: observed,
-    data_status: "LIVE", reason_codes: ["DEMO_ACCOUNT_BINDING_NOT_CONFIGURED"], ready: false,
-    account_mode: "DEMO", broker_server: "HFMarketsGlobal-Demo", configured_symbol: "XAUUSD",
-  } }));
-
-  await page.goto("/");
-  await page.getByRole("button", { name: "Sources & rules" }).click();
-  const card = page.getByLabel("HFM account connection");
-  await expect(card).toContainText("Account ending 5678");
-  await card.getByRole("combobox", { name: "Account type to use" }).selectOption("LIVE");
-  await expect(card).toContainText("Selected real account is not active in MT5");
-  await card.getByRole("combobox", { name: "Account type to use" }).selectOption("DEMO");
-  await expect(card).toContainText("Selected demo account is active in MT5");
+  let release: (() => void) | undefined;
+  await page.route("**/api/research/validation", async (route) => {
+    await new Promise<void>((resolve) => { release = resolve; });
+    await route.fulfill({ json: validation });
+  });
+  try {
+    await page.goto("/?view=settings");
+    await expect(page.locator(".strategy-controls-card").getByRole("button", { name: "Disable", exact: true })).toHaveCount(3);
+    await page.locator(".context-setup-card summary").click();
+    await expect(page.getByRole("button", { name: "Save context" })).toBeEnabled();
+  } finally { release?.(); }
 });
 
-test("shows a verified HFM real account as connected for research without taking credentials", async ({ page }) => {
+test("rule changes need a token, persist the returned choice, and serialize pending changes", async ({ page }) => {
   await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
-  await page.route("**/api/hfm/account/status", (route) => route.fulfill({ json: {
-    api_version: "v1", source: "MT5_HFM_ACCOUNT", source_timestamp_utc: null, observed_at_utc: observed,
-    data_status: "LIVE", reason_codes: [], connected: true,
-    account_mode: "LIVE", broker_server: "HFMarketsGlobal-Live1", configured_symbol: "XAUUSD",
-  } }));
-  await page.route("**/api/hfm/demo/status", (route) => route.fulfill({ json: {
-    api_version: "v1", source: "MT5_HFM_DEMO", source_timestamp_utc: null, observed_at_utc: observed,
-    data_status: "LIVE", reason_codes: ["HFM_DEMO_ACCOUNT_REQUIRED"], ready: false,
-    account_mode: "LIVE", broker_server: "HFMarketsGlobal-Live1", configured_symbol: "XAUUSD",
-  } }));
-
-  await page.goto("/");
-  await page.getByRole("button", { name: "Sources & rules" }).click();
-  await page.getByRole("button", { name: "Check HFM connection" }).click();
-
-  const card = page.getByLabel("HFM account connection");
-  await expect(card).toContainText("HFM LIVE CONNECTED");
-  await expect(card).toContainText("Selected demo account is not active in MT5");
-  await card.getByRole("combobox", { name: "Account type to use" }).selectOption("LIVE");
-  await expect(card).toContainText("Selected real account is active in MT5");
-  await expect(card).toContainText("Real-account order automation is locked");
-  await expect(card).toContainText("HFMarketsGlobal-Live1");
-  await expect(card).not.toContainText("Optional demo safety binding");
-  await expect(card.getByRole("link", { name: "Open HFM account portal" })).toHaveAttribute("href", "https://my.hfm.com/en/login");
-  await expect(card.locator('input[type="password"]')).toHaveCount(0);
+  let persisted = strategySettings;
+  let finish: (() => void) | undefined;
+  await page.route("**/api/research/strategies", (route) => route.fulfill({ json: persisted }));
+  await page.route("**/api/research/strategies/STRUCTURE_ALIGNMENT", async (route) => {
+    expect(route.request().headers()["x-pyon-operator-token"]).toBe("test-owner");
+    expect(route.request().postDataJSON()).toEqual({ enabled: false });
+    await new Promise<void>((resolve) => { finish = resolve; });
+    persisted = { ...strategySettings, settings: strategySettings.settings.map((item) => ({ ...item, enabled: item.strategy_id !== "STRUCTURE_ALIGNMENT" })) };
+    await route.fulfill({ json: persisted });
+  });
+  await page.goto("/?view=settings");
+  const rules = page.locator(".strategy-controls-card");
+  await rules.getByRole("button", { name: "Disable", exact: true }).first().click();
+  await expect(rules.getByRole("alert")).toContainText("operator token");
+  await expect(page.locator(".error-strip")).toHaveCount(0);
+  await rules.getByLabel("Local operator token").fill("test-owner");
+  await rules.getByRole("button", { name: "Disable", exact: true }).first().click();
+  await expect(rules.getByRole("button", { name: "Disable", exact: true }).last()).toBeDisabled();
+  await expect.poll(() => Boolean(finish)).toBe(true);
+  finish!();
+  await expect(rules.getByRole("button", { name: "Enable", exact: true })).toBeEnabled();
+  await expect(rules.getByRole("alert")).toHaveCount(0);
 });
 
-test("first-run guidance accepts either HFM account type and directs sign-in to MT5", async ({ page }) => {
+test("invalid context keeps its draft and local error, then confirms a successful save", async ({ page }) => {
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  let failing = true;
+  let saved = { ...localSettings };
+  await page.route("**/api/settings", async (route) => {
+    if (route.request().method() === "PUT") {
+      if (failing) { await route.fulfill({ status: 422, json: { detail: { message: "Exact broker symbol is unavailable" } } }); return; }
+      saved = { ...saved, ...route.request().postDataJSON() };
+    }
+    await route.fulfill({ json: saved });
+  });
+  await page.goto("/?view=settings");
+  const panel = page.locator(".context-setup-card");
+  await panel.locator("summary").click();
+  await panel.getByLabel("Dollar index").fill("DXY.exact");
+  await panel.getByRole("button", { name: "Save context" }).click();
+  await expect(panel.getByRole("alert")).toContainText("Exact broker symbol is unavailable");
+  await expect(panel.getByLabel("Dollar index")).toHaveValue("DXY.exact");
+  await expect(page.locator(".error-strip")).toHaveCount(0);
+  failing = false;
+  await panel.getByRole("button", { name: "Save context" }).click();
+  await expect(panel.getByRole("status")).toContainText("Context settings saved");
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+});
+
+test("first-run setup requests only a market-data source and exact instrument", async ({ page }) => {
   await mockSnapshot(page, { connection: disconnected, quote: unavailableQuote, analysis: unavailableAnalysis, candles: unavailableCandles, research: unavailableResearch });
-
   await page.goto("/");
-
   const wizard = page.getByRole("heading", { name: "Connect the terminal already signed in to your broker." }).locator("..");
-  await expect(wizard).toContainText("demo or real HFM MT5 trading account");
-  await expect(wizard.getByRole("link", { name: "Open HFM account portal" })).toHaveAttribute("href", "https://my.hfm.com/en/login");
+  await expect(wizard).toContainText("market-data access");
+  await expect(wizard).toContainText("Trading permissions are not required");
+  await expect(wizard.getByRole("combobox", { name: "Account type to use" })).toHaveCount(0);
+  await expect(wizard.locator('input[type="password"]')).toHaveCount(0);
+  await expect(wizard.getByRole("link", { name: "Open HFM account portal" })).toHaveCount(0);
 });
 
 test("identifies observers that are not configured instead of calling them pending", async ({ page }) => {
@@ -1020,7 +1451,7 @@ test("identifies observers that are not configured instead of calling them pendi
   await page.goto("/");
 
   const coordination = page.locator(".watch-bot-line");
-  await expect(coordination).toContainText("5/6 live");
+  await expect(coordination).toContainText("5/6 source-current");
   await expect(coordination).toContainText("1 not configured");
   await expect(coordination).not.toContainText("1 pending");
 });
@@ -1051,6 +1482,7 @@ test("keeps context-source fields named and visibly focused", async ({ page }) =
 
   await page.goto("/");
   await page.getByRole("button", { name: "Sources & rules" }).click();
+  await page.locator(".context-setup-card summary").click();
 
   const dollarIndex = page.getByLabel("Dollar index");
   await expect(dollarIndex).toHaveAttribute("name", "dxy_symbol");
@@ -1107,7 +1539,7 @@ test("shows an aligned research watch without turning it into an order instructi
 
   await expect(page.getByRole("heading", { name: "WATCH SHORT" })).toBeVisible();
   await expect(page.locator(".watch-primary-blocker")).toContainText("Unmet requirement");
-  await expect(page.locator(".watch-primary-blocker")).toContainText("Spread baseline is incomplete");
+  await expect(page.locator(".watch-primary-blocker")).toContainText("Data-quality proof is not satisfied despite a CLEAR summary");
   const levels = page.getByLabel("Research reference levels");
   await expect(levels.getByText("Entry", { exact: true })).toBeVisible();
   await expect(levels.getByText("4,077.75", { exact: true })).toBeVisible();
@@ -1115,9 +1547,9 @@ test("shows an aligned research watch without turning it into an order instructi
   await expect(levels.getByText("TP1", { exact: true })).toBeVisible();
   await expect(levels.getByText("TP2", { exact: true })).toBeVisible();
   await capturePhaseZeroBaseline(page, testInfo.project.name, "active-research-watch");
-  const watchSummary = page.locator(".live-watch-summary");
-  await expect(watchSummary).toContainText("Automatic monitoring is active and withdraws when a source or rule changes.");
-  await expect(watchSummary).toBeVisible();
+  await expect(page.locator(".live-watch-summary")).toHaveCount(0);
+  await expect(page.getByRole("status", { name: "Research eligibility" })).toContainText("Indicative scenario · not publication qualified");
+  await expect(levels).toContainText("Unvalidated references · no order execution.");
   await page.getByRole("group", { name: "Detailed research review" }).locator("summary").first().click();
   await expect(page.getByText("100/100")).toBeVisible();
   await expect(page.getByText("Multi-session context", { exact: true })).toBeVisible();
@@ -1125,7 +1557,7 @@ test("shows an aligned research watch without turning it into an order instructi
   await expect(page.getByLabel("Signal publication proof")).toContainText("Signal publication withheld");
   await expect(page.getByLabel("Signal publication proof")).toContainText("1/2 checks passed");
   await expect(page.getByLabel("Signal publication proof")).toContainText("First blocker: DATA_QUALITY_CLEAR");
-  await expect(page.getByLabel("Signal publication proof")).toContainText("Spread baseline is incomplete");
+  await expect(page.getByLabel("Signal publication proof")).toContainText("Data-quality proof is not satisfied despite a CLEAR summary");
   await page.getByRole("button", { name: "Save review snapshot" }).click();
   await expect(page.getByRole("dialog").getByRole("heading", { name: "WATCH SHORT" })).toBeVisible();
   await expect(page.locator(".modal-gates .gate-watch")).toHaveText("WATCH");
@@ -1207,6 +1639,72 @@ test("keeps a workspace view addressable and restores it with browser back", asy
   await expect(page.getByRole("heading", { name: "History" })).toBeVisible();
 });
 
+test("history keeps prices and outcomes scannable while evidence is collapsed and filterable", async ({ page }) => {
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  const levelOutcome = { label_version: "price-level-observation-v1", state: "TP2_TOUCHED", review_state: "EXPIRED",
+    source: "MT5_COMPLETED_BROKER_CANDLES", timeframe: "M1", tracking_end_utc: observed, observed_through_utc: observed,
+    entry_touched_at_utc: observed, tp1_touched_at_utc: observed, tp2_touched_at_utc: observed, stop_touched_at_utc: null,
+    first_barrier: "TP1", coverage_state: "COMPLETE", expected_bars: 59, observed_bars: 59, excluded_prefix_seconds: 0,
+    favorable_excursion_r: 2, adverse_excursion_r: .5, reason_codes: [] };
+  const entry = { ...signalHistory.entries[0], signal_id: "journal-1", signal_kind: "AUTOMATIC", broker_server: "MetaQuotes-Demo",
+    decision: "WATCH_SHORT", expires_at_utc: "2026-01-01T00:00:00Z", summary: "Original decision explanation retained for audit.",
+    reference_levels: { entry: 4078.15, stop_loss: 4083.15, take_profit_1: 4073.15, take_profit_2: 4068.15,
+      source_candle_close_utc: observed, quote_observed_at_utc: observed, basis: "M5_ATR14_1R_2R_UNVALIDATED" },
+    signal_proof: { publication_state: "ELIGIBLE", performance_state: "UNVALIDATED", checks: [
+      { code: "FRESH_BROKER_QUOTE", passed: true, detail: "Decision-time quote verified" }], rule_versions: ["structure-alignment-v1"], reason_codes: [] },
+    level_outcome: levelOutcome };
+  await page.route("**/api/signals/history", route => route.fulfill({ json: { ...signalHistory,
+    entries: [entry, { ...entry, signal_id: "journal-2", reference_levels: null, level_outcome: { ...levelOutcome, state: "DATA_GAP", coverage_state: "GAPS", observed_bars: 20 } }] } }));
+  await page.goto("/?view=history");
+  const records = page.locator(".signal-record");
+  await expect(records).toHaveCount(2);
+  const first = records.first();
+  await expect(first.getByText("TP2 reached", { exact: true })).toBeVisible();
+  await expect(first.getByText("Review expired", { exact: true })).toBeVisible();
+  await expect(first.getByText("4,078.15", { exact: true })).toBeVisible();
+  await expect(first.getByText(entry.summary, { exact: true })).not.toBeVisible();
+  await expect(first.getByText("Decision-time quote verified", { exact: false })).not.toBeVisible();
+  await first.getByText("Details", { exact: true }).click();
+  await expect(first.getByText(entry.summary, { exact: true })).toBeVisible();
+  await expect(first.getByText("Decision-time quote verified", { exact: false })).toBeVisible();
+  await first.getByText("Details", { exact: true }).click();
+  await page.getByLabel("Filter signal outcomes").selectOption("uncertain");
+  await expect(records).toHaveCount(1);
+  await expect(records.first()).toContainText("Incomplete price history");
+  await expect(records.first()).toContainText("Levels unavailable");
+  await page.getByLabel("Filter signal outcomes").selectOption("stops");
+  await expect(records).toHaveCount(0);
+  await expect(page.getByText("No signals match this outcome filter.")).toBeVisible();
+  await page.getByLabel("Filter signal outcomes").selectOption("all");
+  await expect(records).toHaveCount(2);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("older history rejects another source and can retry without losing the latest page", async ({ page }) => {
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  let wrongSource = true;
+  const outcome_summary = { automatic_signals: 0, overlapping_clusters: 0, favorable_closes: 0, adverse_closes: 0,
+    outcome_counts: {}, performance_state: "INSUFFICIENT_INDEPENDENT_EVIDENCE", reason_codes: [], offset: 0, has_more: true, scope: "CURRENT_PAGE_SAME_BROKER" };
+  await page.route("**/api/signals/history**", route => {
+    if (route.request().url().includes("offset=50")) return route.fulfill({ json: { ...signalHistory,
+      broker_server: wrongSource ? "Other-Broker" : "MetaQuotes-Demo",
+      entries: [{ ...signalHistory.entries[0], signal_id: "older-review", summary: "Older saved review" }], outcome_summary: { ...outcome_summary, offset: 50, has_more: false } } });
+    return route.fulfill({ json: { ...signalHistory, outcome_summary } });
+  });
+  await page.goto("/?view=history");
+  await page.getByRole("button", { name: "Older history", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("Older history could not be loaded");
+  await expect(page.locator(".manual-history")).toContainText(signalHistory.entries[0].summary);
+  wrongSource = false;
+  await page.getByRole("button", { name: "Older history", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Back to latest" })).toBeVisible();
+  await page.locator(".manual-history > summary").click();
+  await expect(page.getByText("Older saved review", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Back to latest" }).click();
+  await expect(page.locator(".manual-history")).toContainText(signalHistory.entries[0].summary);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
 test("alerts on a new qualified signal and shows its frozen levels and proof in history", async ({ page }) => {
   const now = Date.now();
   let entries: object[] = [];
@@ -1273,17 +1771,129 @@ test("withdraws last-known live prices and levels when quote packets stop", asyn
     analysis: liveAnalysis, candles: liveCandles, research: liveResearch, liveWatch: staleWatch,
   });
   await page.goto("/");
-  await expect(page.getByRole("status").filter({ hasText: "STALE" })).toBeVisible();
+  await expect(page.locator(".status-block")).toContainText("STALE");
+  await expect(page.getByRole("status", { name: "Market feed status" })).toContainText("recorded candles");
   await expect(page.getByRole("heading", { name: "SOURCE STALE" })).toBeVisible();
   await expect(page.getByLabel("Research reference levels")).toContainText("No entry / stop / targets");
   await expect(page.locator(".quotes")).not.toContainText("4077.75");
+});
+
+test("briefly future tick packets keep only a still-fresh verified price until maturity", async ({ page }) => {
+  let socket: import("@playwright/test").WebSocketRoute | undefined;
+  await page.routeWebSocket("**/ws/live", (next) => { socket = next; });
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  await page.route("**/api/quote", (route) => route.fulfill({ json: { ...liveQuote, observed_at_utc: new Date().toISOString(), tick_age_seconds: .1 } }));
+  await page.goto("/");
+  await expect(page.locator(".quotes")).toContainText("4077.75");
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await page.clock.runFor(1000);
+  const at = await page.evaluate(() => Date.now());
+  socket!.send(JSON.stringify({ type: "quote", sequence: 100, observed_at_utc: new Date(at).toISOString(),
+    payload: { ...liveQuote, observed_at_utc: new Date(at).toISOString(), tick_age_seconds: .1 } }));
+  await page.clock.runFor(20);
+  socket!.send(JSON.stringify({ type: "quote", sequence: 101, observed_at_utc: new Date(at + 20).toISOString(),
+    payload: { ...liveQuote, bid: 4080.25, ask: 4080.65, observed_at_utc: new Date(at + 20).toISOString(), tick_age_seconds: -.4 } }));
+  await page.clock.runFor(100);
+  await expect(page.locator(".quotes")).toContainText("4077.75");
+  await expect(page.locator(".status-block strong")).toHaveText("LIVE");
+  await page.clock.runFor(1000);
+  await expect(page.locator(".quotes")).toContainText("4080.25");
+  await expect(page.locator(".status-block strong")).toHaveText("LIVE");
+});
+
+test("feed transitions and transient request errors do not resize or unfit the desktop chart", async ({ page }) => {
+  await page.setViewportSize({ width: 1366, height: 768 });
+  let socket: import("@playwright/test").WebSocketRoute | undefined;
+  let failQuote = false;
+  await page.routeWebSocket("**/ws/live", (next) => { socket = next; });
+  await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
+  await page.route("**/api/quote", (route) => route.fulfill(failQuote
+    ? { status: 503, json: { detail: "TEMPORARY_QUOTE_FAILURE" } }
+    : { json: { ...liveQuote, observed_at_utc: new Date().toISOString(), tick_age_seconds: .1 } }));
+  await page.goto("/");
+  const canvas = page.locator(".chart-canvas");
+  await expect(canvas).toBeVisible();
+  await expect(page.locator("main")).toHaveClass(/market-desk-page/);
+  const before = (await canvas.boundingBox())!;
+  socket!.send(JSON.stringify({ type: "quote", sequence: 100, observed_at_utc: new Date().toISOString(),
+    payload: { ...liveQuote, observed_at_utc: new Date().toISOString(), data_status: "STALE", tick_age_seconds: 20 } }));
+  await expect(page.getByRole("status", { name: "Market feed status" })).toContainText("recorded candles");
+  const stale = (await canvas.boundingBox())!;
+  expect(Math.abs(stale.y - before.y)).toBeLessThanOrEqual(1);
+  expect(Math.abs(stale.height - before.height)).toBeLessThanOrEqual(1);
+  failQuote = true;
+  socket!.send(JSON.stringify({ type: "provider_status", sequence: 101, observed_at_utc: new Date().toISOString(),
+    payload: { data_status: "SOURCE_ERROR", reason_codes: ["TEMPORARY_QUOTE_FAILURE"] } }));
+  await expect(page.getByRole("alert")).toContainText("Unable to refresh broker data");
+  await expect(page.locator("main")).toHaveClass(/market-desk-page/);
+  const failed = (await canvas.boundingBox())!;
+  expect(Math.abs(failed.height - before.height)).toBeLessThanOrEqual(1);
+  await expect(page.locator(".today-events-card")).toBeInViewport({ ratio: 1 });
+  failQuote = false;
+  socket!.send(JSON.stringify({ type: "quote", sequence: 102, observed_at_utc: new Date().toISOString(),
+    payload: { ...liveQuote, observed_at_utc: new Date().toISOString(), tick_age_seconds: .1 } }));
+  await expect(page.getByRole("alert")).toHaveCount(0, { timeout: 12_000 });
+  await expect(page.locator("main")).toHaveClass(/market-desk-page/);
+});
+
+test("clock-pending archive chart recovers on the first verified live stream quote", async ({ page }) => {
+  let socket: import("@playwright/test").WebSocketRoute | undefined;
+  let nativeReady = false;
+  await page.routeWebSocket("**/ws/live", (next) => { socket = next; });
+  const pending = { ...liveQuote, data_status: "SOURCE_ERROR", bid: null, ask: null,
+    reason_codes: ["BROKER_CLOCK_CALIBRATION_PENDING"] };
+  const archive = { ...liveCandles, source: "MT5_LOCAL_ARCHIVE", data_status: "STALE",
+    reason_codes: ["RECORDED_HISTORY_ONLY"], candles: liveCandles.candles.map((bar) => ({ ...bar, completed: true })) };
+  await mockSnapshot(page, { connection: liveConnection, quote: pending, analysis: unavailableAnalysis,
+    candles: archive, research: unavailableResearch });
+  await page.route("**/api/quote", (route) => route.fulfill({ json: nativeReady
+    ? { ...liveQuote, observed_at_utc: new Date().toISOString(), tick_age_seconds: .1 } : pending }));
+  await page.route("**/api/candles?**", (route) => route.fulfill({ json: nativeReady ? liveCandles : archive }));
+  await page.goto("/");
+  await expect(page.locator(".chart-canvas")).toBeVisible();
+  await expect(page.locator(".source-chip")).toContainText("RECORDED HISTORY");
+  await expect(page.locator(".status-block")).toContainText("VERIFYING CLOCK");
+  await expect(page.locator(".quotes")).not.toContainText("4077.75");
+  await page.getByText("Source help & retry", { exact: true }).click();
+  await expect(page.getByRole("button", { name: "Check source", exact: true })).toBeVisible();
+  nativeReady = true;
+  socket!.send(JSON.stringify({ type: "quote", sequence: 100, observed_at_utc: new Date().toISOString(),
+    payload: { ...liveQuote, observed_at_utc: new Date().toISOString(), tick_age_seconds: .1 } }));
+  await expect(page.locator(".source-chip")).not.toContainText("RECORDED HISTORY", { timeout: 3_000 });
+  await expect(page.getByRole("status", { name: "Market feed status" })).toHaveCount(0);
+});
+
+test("backtest risk shows missing costs as unavailable rather than zero", async ({ page }) => {
+  await mockSnapshot(page, { connection: liveConnection, quote: unavailableQuote, analysis: unavailableAnalysis,
+    candles: liveCandles, research: unavailableResearch });
+  await page.route("**/api/backtests/run", (route) => route.fulfill({ json: {
+    source: "TEST_RESEARCH", observed_at_utc: observed, source_timestamp_utc: observed, data_status: "STALE", reason_codes: [],
+    run_id: "test-risk", symbol: "XAUUSD", timeframe: "M5", completed_candles: 100, results: [],
+    cost_model: "Unavailable", limitation: "Research observations only", risk_analysis: {
+      version: "m5-fixed-risk-stress-v1", state: "REVIEW_REQUIRED", promotion: "NOT_APPROVED", point_available: false,
+      strategies: [{ strategy_id: "PRICE_STRUCTURE_BASELINE", overlap_excluded: 2, boundary_excluded: 1,
+        partitions: [{ partition: "held_out", observations: 2, max_adverse_excursion_price: 3.5,
+          tail_state: "INSUFFICIENT_TAIL_SAMPLE", scenarios: [{ scenario: "recorded_spread", usable_observations: 0,
+            mean_spread_adjusted_points: null, max_drawdown_points: null, longest_adverse_streak: null }] }] }],
+    },
+  } }));
+  await page.goto("/?view=validation");
+  await page.getByRole("button", { name: "Run backtest", exact: true }).click();
+  await page.getByText("Risk stress analysis", { exact: true }).click();
+  const risk = page.getByRole("region", { name: "Historical risk analysis" });
+  await expect(risk).toContainText("Unavailable");
+  await expect(risk).toContainText("3.50");
+  await expect(risk).toContainText("Not account P&L");
+  await expect(risk).toContainText("Not enough observations for tail estimates");
+  await expect(page.getByText("Direction labels are not a TP/SL win rate or proof of net profitability.", { exact: false })).toBeVisible();
 });
 
 test("keeps essential desktop trading labels legible", async ({ page }) => {
   await mockSnapshot(page, { connection: liveConnection, quote: liveQuote, analysis: liveAnalysis, candles: liveCandles, research: liveResearch });
   await page.goto("/");
   await expect(page.locator(".status-block small")).toHaveCSS("font-size", "10px");
-  await expect(page.getByRole("button", { name: "Market desk" })).toHaveCSS("font-size", "12px");
+  await expect(page.getByRole("button", { name: "Market desk" })).toHaveCSS("font-size", page.viewportSize()!.width <= 600 ? "12px" : "13px");
   await expect(page.locator(".chart-options summary")).toHaveCSS("font-size", "12px");
   await expect(page.locator(".live-watch-metrics span").first()).toHaveCSS("font-size", "11px");
 });

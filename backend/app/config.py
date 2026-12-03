@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import os
+from app.security.operator_access import load_operator_token
 
 
 def _environment_flag(name: str, default: bool) -> bool:
@@ -37,9 +38,9 @@ class Settings:
     us10y_symbol: str | None = os.getenv("PYON_US10Y_SYMBOL") or None
     wti_symbol: str | None = os.getenv("PYON_WTI_SYMBOL") or None
     volatility_symbol: str | None = os.getenv("PYON_VOLATILITY_SYMBOL") or None
-    operator_token: str | None = os.getenv("PYON_OPERATOR_TOKEN") or None
-    hfm_demo_login: str | None = os.getenv("PYON_HFM_DEMO_LOGIN") or None
-    hfm_demo_server: str | None = os.getenv("PYON_HFM_DEMO_SERVER") or None
+    operator_token: str | None = load_operator_token()
+    fred_api_key: str | None = os.getenv("PYON_FRED_API_KEY") or None
+    bea_api_key: str | None = os.getenv("PYON_BEA_API_KEY") or None
     database_path: Path = PROJECT_ROOT / "data" / "pyontrading2.db"
     frontend_dist: Path = PROJECT_ROOT / "frontend" / "dist"
 

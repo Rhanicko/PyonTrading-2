@@ -1,0 +1,45 @@
+.intelligence-lab { grid-column: 1 / -1; padding: 20px; min-width: 0; }
+.intelligence-lab header, .intelligence-actions { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.intelligence-lab h2 { font-size: 23px; margin: 6px 0; }
+.intelligence-lab h3 { font-size: 15px; margin: 10px 0; }
+.intelligence-lab p, .intelligence-lab li, .intelligence-lab label { font-size: 14px; line-height: 1.6; }
+.intelligence-lab p, .intelligence-lab small { color: var(--muted); }
+.intelligence-lab small { display: block; font-size: 12px; line-height: 1.5; }
+.intelligence-lab button, .intelligence-lab input { min-height: 40px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-raised); color: var(--ink); max-width: 100%; }
+.intelligence-lab button { cursor: pointer; }
+.intelligence-lab button:disabled { opacity: .55; cursor: not-allowed; }
+.intelligence-lab button:focus-visible, .intelligence-lab input:focus-visible, .intelligence-lab summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.intelligence-funnel { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.intelligence-funnel > div, .intelligence-horizons article { background: var(--surface-raised); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+.intelligence-funnel dt { font-size: 12px; text-transform: capitalize; color: var(--muted); }
+.intelligence-funnel dd { font-size: 25px; margin: 6px 0 0; color: var(--ink); }
+.intelligence-boundary { border-left: 2px solid var(--warning); padding: 8px 12px; }
+.intelligence-columns, .intelligence-dates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.intelligence-horizons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.intelligence-lab ul { list-style: none; margin: 0; padding: 0; }
+.intelligence-lab li { display: flex; justify-content: space-between; gap: 14px; padding: 10px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.intelligence-lab li > strong { white-space: nowrap; font-size: 12px; }
+.intelligence-lab details { border-top: 1px solid var(--line); padding: 14px 0; margin-top: 12px; }
+.intelligence-lab summary { cursor: pointer; font-size: 14px; color: var(--ink); }
+.intelligence-lab label { display: grid; gap: 6px; margin: 12px 0; }
+.intelligence-lab form { margin-top: 20px; padding-top: 10px; border-top: 1px solid var(--line); }
+.shadow-workbench { margin: 20px 0; border: 1px solid var(--line); border-radius: 10px; padding: 16px; background: var(--surface-raised); min-width: 0; }
+.shadow-results { margin-top: 16px; }
+.intelligence-lab .shadow-workbench form { margin: 0; padding: 0; border: 0; }
+.shadow-results h4 { margin: 10px 0; font-size: 15px; }
+.shadow-workbench .intelligence-columns > section { min-width: 0; }
+.intelligence-lab li.intelligence-source { display: block; padding: 16px 0; }
+.intelligence-source-heading { display: flex; justify-content: space-between; gap: 12px; align-items: start; }
+.intelligence-source-heading a { flex-shrink: 0; font-size: 12px; padding: 3px; }
+.intelligence-source-values { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 10px 0; }
+.intelligence-source-values > div { border: 1px solid var(--line); border-radius: 7px; padding: 10px; background: var(--surface-raised); }
+.intelligence-source-values dt { color: var(--muted); font-size: 12px; }
+.intelligence-source-values dd { margin: 4px 0; color: var(--ink); font-size: 17px; font-variant-numeric: tabular-nums; }
+.macro-coverage li > details { width: 100%; min-width: 0; margin-top: 0; border-top: 0; padding: 2px 0; }
+.macro-coverage-values { margin: 10px 0; }
+.macro-coverage-values > div { display: flex; align-items: start; justify-content: space-between; gap: 14px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.macro-coverage-values dt { min-width: 0; overflow-wrap: anywhere; }
+.macro-coverage-values dt small { display: block; color: var(--muted); margin-top: 4px; }
+.macro-coverage-values dd { flex-shrink: 0; margin: 0; font-variant-numeric: tabular-nums; }
+@media (max-width: 700px) { .intelligence-lab { padding: 14px; } .intelligence-columns, .intelligence-horizons, .intelligence-dates { grid-template-columns: 1fr; } .intelligence-funnel { grid-template-columns: repeat(2, minmax(0, 1fr)); } .intelligence-lab li { flex-wrap: wrap; } }
+@media (max-width: 480px) { .intelligence-source-values { grid-template-columns: 1fr; } .intelligence-source-heading { flex-wrap: wrap; } }

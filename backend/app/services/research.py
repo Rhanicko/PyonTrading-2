@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from pathlib import Path
+from time import perf_counter
+from app.market.contracts import validate_contract
 
 from app.analysis.quality import assess_data_quality, classify_session_and_regime
 from app.analysis.confluence import validate_top_down
@@ -14,6 +17,9 @@ from app.adapters.official_macro import OfficialMacroScheduleAdapter
 from app.adapters.mt5 import MT5Adapter
 from app.schemas.market import Candle, DataQualityReport, DataStatus, EventsResponse, LiveResearchWatchResponse, MarketAnalysisResponse, MarketDepthReport, OperationsStatus, PaperTradingReport, ProfessionalResearchReport, QuoteResponse, ResearchBotReport, ResearchReferenceLevels, ResearchResponse, ResearchSignalProof, ResearchSignalProofCheck, StrategyEnsemble, StrategyVote, TechnicalIndicators, TimeframeEvidence
 from app.services.cross_market import CrossMarketContextService
+from app.services.intelligence import ACTIVITY_POLICY_VERSION, CONTRACT_VERSION, LEGACY_POLICY_VERSION, RESILIENT_POLICY_VERSION, POLICY_VERSION, SUPPORTED_REPLAY_POLICIES, RecordingReader, fingerprint
+from app.analysis.professional import ACTIVITY_BASELINE_BARS
+from app.schemas.market import DecisionTrace
 from app.storage.database import (
     count_research_evidence,
     read_operations_status,
@@ -77,6 +83,7 @@ class TimeframeAssessment:
     total_gaps: int = 0
     indicators: TechnicalIndicators | None = None
     window: tuple[Candle, ...] = ()
+    activity_window: tuple[Candle, ...] = ()
     setup_kind: str | None = None
     setup_known_at_utc: datetime | None = None
     invalidation_price: float | None = None
@@ -92,12 +99,15 @@ class ResearchCoordinator:
         database_path: Path,
         official_macro: OfficialMacroScheduleAdapter | None = None,
         cross_market: CrossMarketContextService | None = None,
+        public_macro=None,
     ) -> None:
         self.adapter = adapter
         self.calendar = calendar
         self.database_path = database_path
         self.official_macro = official_macro
         self.cross_market = cross_market
+        self.public_macro = public_macro
+        self.last_diagnostics: dict = {}
 
     def snapshot(
         self,
@@ -106,15 +116,48 @@ class ResearchCoordinator:
         *,
         persist_evidence: bool = True,
         quote_snapshot: QuoteResponse | None = None,
+        observed_at_utc: datetime | None = None,
+        runtime_state: dict | None = None,
+        capture: dict | None = None,
+        diagnostic_capture: dict | None = None,
+        staged_evidence: dict | None = None,
+        _policy_version: str = POLICY_VERSION,
     ) -> ResearchResponse:
-        now = datetime.now(UTC)
+        if _policy_version not in SUPPORTED_REPLAY_POLICIES:
+            raise ValueError("REPLAY_VERSION_UNSUPPORTED")
+        legacy_readings = _policy_version == LEGACY_POLICY_VERSION
+        timings = {}
+        started = previous = perf_counter()
+        def mark(stage):
+            nonlocal previous
+            current = perf_counter()
+            timings[stage] = {"duration_ms": round((current - previous) * 1000, 3)}
+            previous = current
+        now = observed_at_utc or datetime.now(UTC)
         quote = quote_snapshot if quote_snapshot is not None else self.adapter.quote(symbol)
-        chart_bot, anchor, chart_evidence = self._chart_bot(symbol, now)
-        macro_sources = self.official_macro.snapshot() if self.official_macro else []
+        if _policy_version in {RESILIENT_POLICY_VERSION, ACTIVITY_POLICY_VERSION, POLICY_VERSION}:
+            quote = validate_contract(quote)
+        state = dict(runtime_state) if runtime_state is not None else {
+            "operations": read_operations_status(self.database_path),
+            "strategy_settings": read_strategy_settings(self.database_path, symbol=symbol),
+            "evidence_before": count_research_evidence(self.database_path, symbol),
+        }
+        reader = RecordingReader(self.adapter)
+        mark("quote_and_controls")
+        chart_bot, anchor, chart_evidence = self._chart_bot(symbol, now, reader=reader, evidence_count=state["evidence_before"], activity_baseline=_policy_version in {ACTIVITY_POLICY_VERSION, POLICY_VERSION})
+        mark("chart_windows")
+        macro_sources = self._optional_snapshot("official_macro", now) if self.official_macro else []
+        published_macro = deepcopy(self._optional_snapshot("public_macro", now)) if self.public_macro else None
+        calendar_response = calendar_response or self.calendar.upcoming_usd_events()
         calendar_bot, calendar_state = self._calendar_bot(now, calendar_response, macro_sources)
+        mark("calendar_and_macro")
         primary_window = list(chart_evidence.primary.window) if chart_evidence else []
-        quality = assess_data_quality(quote, primary_window, timeframe=TIMEFRAME_SPECS[0].duration, now=now)
-        quality = self._with_session_transition(symbol, quality)
+        quality = assess_data_quality(quote, primary_window, timeframe=TIMEFRAME_SPECS[0].duration, now=now, strict_spread=not legacy_readings)
+        if runtime_state is None:
+            quality = self._with_session_transition(symbol, quality)
+            state["session_changed"] = "BROKER_SESSION_STATE_CHANGED" in quality.reason_codes
+        elif state.get("session_changed"):
+            quality = quality.model_copy(update={"reason_codes": [*quality.reason_codes, "BROKER_SESSION_STATE_CHANGED"]})
         regime = classify_session_and_regime(
             primary_window,
             structure=chart_evidence.structure if chart_evidence else "UNAVAILABLE",
@@ -122,28 +165,29 @@ class ResearchCoordinator:
             now=now,
         )
         quality_bot = self._quality_bot(now, quality)
-        momentum_bot = self._momentum_bot(now, chart_evidence)
-        context = self.cross_market.snapshot() if self.cross_market else []
+        momentum_bot = self._momentum_bot(now, chart_evidence, legacy_readings=legacy_readings)
+        mark("quality_and_momentum")
+        context = self._optional_snapshot("cross_market", now) if self.cross_market else []
         context_bot = self._context_bot(now, context)
+        mark("cross_market")
         professional = self._professional_analysis(
             symbol, quote, primary_window, calendar_state,
             cross_market_available=any(item.data_status == DataStatus.LIVE for item in context),
             data_quality=quality,
+            activity_history=list(chart_evidence.primary.activity_window) if chart_evidence and _policy_version in {ACTIVITY_POLICY_VERSION, POLICY_VERSION} else None,
         )
-        professional_bots = self._professional_bots(now, professional)
-        evidence_count = count_research_evidence(self.database_path, symbol)
-        ensemble = self._strategy_ensemble(symbol, chart_evidence, quality, calendar_state)
+        professional_bots = self._professional_bots(now, professional, legacy_flow_status=_policy_version != POLICY_VERSION)
+        mark("professional_and_risk")
+        evidence_count = state.get("evidence_after", state["evidence_before"])
+        ensemble = self._strategy_ensemble(symbol, chart_evidence, quality, calendar_state, runtime_state=state)
         strategy_bot = self._strategy_bot(now, chart_bot, calendar_bot, quality_bot, ensemble, evidence_count)
+        mark("core_ensemble")
 
-        if persist_evidence and symbol and anchor and chart_bot.data_status == DataStatus.LIVE:
-            record_research_evidence(
-                self.database_path,
-                observed_at_utc=now,
-                symbol=symbol,
-                candle_open_utc=anchor.open_time_utc,
+        if (persist_evidence or staged_evidence is not None) and symbol and anchor and chart_bot.data_status == DataStatus.LIVE:
+            evidence = dict(
+                observed_at_utc=now, symbol=symbol, candle_open_utc=anchor.open_time_utc,
                 chart_structure=chart_evidence.structure if chart_evidence else "UNAVAILABLE",
-                calendar_state=calendar_state,
-                consensus_state=ensemble.decision,
+                calendar_state=calendar_state, consensus_state=ensemble.decision,
                 source_statuses={
                     "chart": chart_bot.data_status.value,
                     "calendar": calendar_bot.data_status.value,
@@ -153,8 +197,13 @@ class ResearchCoordinator:
                     },
                 },
             )
-            evidence_count = count_research_evidence(self.database_path, symbol)
-            strategy_bot = self._strategy_bot(now, chart_bot, calendar_bot, quality_bot, ensemble, evidence_count)
+            if staged_evidence is not None:
+                staged_evidence.update(evidence)
+            if persist_evidence:
+                record_research_evidence(self.database_path, **evidence)
+                evidence_count = count_research_evidence(self.database_path, symbol)
+                strategy_bot = self._strategy_bot(now, chart_bot, calendar_bot, quality_bot, ensemble, evidence_count)
+        state["evidence_after"] = evidence_count
 
         broker_ready = (
             quote.data_status == DataStatus.LIVE
@@ -170,6 +219,11 @@ class ResearchCoordinator:
                     "WATCH_LONG": "WATCH LONG",
                     "WATCH_SHORT": "WATCH SHORT",
                 }.get(ensemble.decision, "NO TRADE")
+        bots = [quality_bot, chart_bot, momentum_bot, calendar_bot, context_bot, *professional_bots, strategy_bot]
+        if published_macro and _policy_version in {ACTIVITY_POLICY_VERSION, POLICY_VERSION}:
+            from app.analysis.source_evidence import source_evidence_ledger, annotate_analysts
+            published_macro["evidence_ledger"] = source_evidence_ledger(published_macro, now=now)
+            bots = annotate_analysts(bots, published_macro["evidence_ledger"])
         research = ResearchResponse(
             observed_at_utc=now,
             source_timestamp_utc=self._conservative_source_timestamp(chart_evidence, chart_bot.source_timestamp_utc),
@@ -181,25 +235,27 @@ class ResearchCoordinator:
             symbol=symbol,
             market_state=market_state,
             analysis_timeframes=self._public_timeframe_evidence(chart_evidence),
-            bots=[quality_bot, chart_bot, momentum_bot, calendar_bot, context_bot, *professional_bots, strategy_bot],
+            bots=bots,
             evidence_observations=evidence_count,
             data_quality=quality,
             session_regime=regime,
             cross_market=context,
             official_macro_sources=macro_sources,
+            published_macro=published_macro,
             event_risk_state=calendar_state,
             strategy_ensemble=ensemble,
             professional_analysis=professional,
-            operations=OperationsStatus(**read_operations_status(self.database_path)),
+            operations=OperationsStatus(**state["operations"]),
         )
         gates = self._research_gates(quote, chart_bot, chart_evidence, calendar_bot, calendar_state, quality, professional)
-        auxiliary = tuple(self._timeframe_assessment(symbol, spec, now=now) for spec in AUXILIARY_TIMEFRAME_SPECS)
+        auxiliary = tuple(self._timeframe_assessment(symbol, spec, now=now, reader=reader) for spec in AUXILIARY_TIMEFRAME_SPECS)
         top_down = validate_top_down(
             [*research.analysis_timeframes, *self._public_timeframe_evidence_from_assessments(auxiliary)],
             observed_at=now, risk_clear=all(gate["state"] == "PASS" for gate in gates),
+            legacy_reason_codes=_policy_version != POLICY_VERSION,
         )
         research = research.model_copy(update={"top_down": top_down})
-        return research.model_copy(update={
+        result = research.model_copy(update={
             "live_research_watch": self._build_live_research_watch(
                 research,
                 gates,
@@ -207,6 +263,65 @@ class ResearchCoordinator:
                 chart=chart_evidence,
             ),
         })
+        inputs = {
+            "contract_version": CONTRACT_VERSION, "policy_version": _policy_version,
+            "symbol": symbol, "observed_at_utc": now.isoformat(),
+            "quote": quote.model_dump(mode="json"), "windows": reader.windows,
+            "calendar": calendar_response.model_dump(mode="json"),
+            "macro": [item.model_dump(mode="json") for item in macro_sources],
+            "context": [item.model_dump(mode="json") for item in context],
+            "depth": professional.market_depth.model_dump(mode="json"), "runtime_state": state,
+            "published_macro": published_macro,
+        }
+        # Operation timestamps are datetime objects in the storage reader.
+        import json
+        inputs = json.loads(json.dumps(inputs, default=lambda value: value.isoformat()))
+        digest = fingerprint(inputs)
+        inputs["input_fingerprint"] = digest
+        if capture is not None:
+            capture.update(inputs)
+        decision_id = "decision-" + digest[:32]
+        mark("proof_top_down_and_capture")
+        groups = {"chart": "chart_windows", "calendar": "calendar_and_macro", "quality": "quality_and_momentum", "momentum": "quality_and_momentum", "context": "cross_market", "liquidity": "professional_and_risk", "volume": "professional_and_risk", "order_flow": "professional_and_risk", "risk": "professional_and_risk", "strategy": "core_ensemble", "postmortem": "core_ensemble"}
+        diagnostics = {"decision_id": decision_id, "evaluated_at_utc": now.isoformat(),
+            "total_duration_ms": round((perf_counter() - started) * 1000, 3), "stages": timings,
+            "bots": {bot.bot_id: {"stage": groups[bot.bot_id], "duration_ms": timings[groups[bot.bot_id]]["duration_ms"],
+                "timing_basis": "SHARED_STAGE_NOT_INDEPENDENT_BOT_CPU"} for bot in result.bots}}
+        self.last_diagnostics = diagnostics
+        if diagnostic_capture is not None:
+            diagnostic_capture.update(diagnostics)
+        roles = {"quality": "INTEGRITY_VETO", "risk": "RISK_VETO", "strategy": "COORDINATOR", "postmortem": "EVALUATION"}
+        dependencies = {"strategy": ["quality", "chart", "momentum", "calendar", "risk"], "risk": ["quality", "calendar", "chart", "context"], "postmortem": ["strategy"], "momentum": ["chart"], "liquidity": ["chart"], "volume": ["chart"], "order_flow": ["chart"]}
+        if _policy_version in {RESILIENT_POLICY_VERSION, ACTIVITY_POLICY_VERSION, POLICY_VERSION}:
+            dependencies["risk"] = ["quality", "calendar", "chart", "liquidity", "volume"]
+        return result.model_copy(update={
+            "decision_trace": DecisionTrace(decision_id=decision_id, policy_version=_policy_version, input_fingerprint=digest, evaluated_at_utc=now),
+            "bots": [bot.model_copy(update={"decision_id": decision_id, "role": roles.get(bot.bot_id, "CONTEXT"), "dependency_ids": dependencies.get(bot.bot_id, [])}) for bot in result.bots],
+            "live_research_watch": result.live_research_watch.model_copy(update={"decision_id": decision_id}),
+        })
+
+    def _optional_snapshot(self, name: str, now: datetime):
+        """Optional enrichment failures cannot take down required-source review.
+
+        Fallbacks are captured like normal inputs, so an offline replay needs
+        neither network access nor a repetition of the original exception.
+        """
+        from app.schemas.market import CrossMarketFeature, OfficialMacroSource
+        try:
+            return getattr(self, name).snapshot()
+        except Exception as error:
+            reasons = ["OPTIONAL_SOURCE_UNAVAILABLE", f"{name.upper()}_{type(error).__name__}"]
+            if name == "official_macro":
+                return [OfficialMacroSource(provider=provider, source_url=url,
+                    data_status=DataStatus.SOURCE_ERROR, retrieved_at_utc=now, reason_codes=reasons)
+                    for provider, url in (("BLS", "https://www.bls.gov/schedule/"), ("BEA", "https://www.bea.gov/news/schedule"), ("FEDERAL_RESERVE", "https://www.federalreserve.gov/newsevents/calendar.htm"))]
+            if name == "cross_market":
+                return [CrossMarketFeature(key=key, data_status=DataStatus.SOURCE_ERROR,
+                    summary="Optional context unavailable; no directional vote.", reason_codes=reasons)
+                    for key in ("DXY", "US10Y", "WTI", "VOLATILITY")]
+            return {"source": "BLS_PUBLIC_API_V1", "source_url": "https://api.bls.gov/publicAPI/v1/timeseries/data/",
+                "kind": "PUBLISHED_MACRO_NOT_TICK", "state": "UNAVAILABLE", "observations": [],
+                "retrieved_at_utc": None, "reason_codes": reasons}
 
     def analyze_market(self, symbol: str | None) -> MarketAnalysisResponse:
         """Save an on-demand review of the same evidence and gates used by the live watch."""
@@ -672,6 +787,7 @@ class ResearchCoordinator:
         calendar_state: str,
         cross_market_available: bool = False,
         data_quality: DataQualityReport | None = None,
+        activity_history: list[Candle] | None = None,
     ) -> ProfessionalResearchReport:
         """Collect optional broker-depth capability separately from price data.
 
@@ -684,7 +800,14 @@ class ResearchCoordinator:
             raise TypeError("PROFESSIONAL_RESEARCH_REQUIRES_QUOTE_RESPONSE")
         read_depth = getattr(self.adapter, "market_depth", None)
         if callable(read_depth):
-            depth = read_depth(symbol)
+            try:
+                depth = read_depth(symbol)
+            except Exception as error:
+                depth = MarketDepthReport(
+                    data_status=DataStatus.SOURCE_ERROR,
+                    summary="Optional broker-depth read failed; completed-candle research continues without a book.",
+                    reason_codes=["MT5_DEPTH_READ_FAILED", type(error).__name__, "NOT_CONSOLIDATED_FUTURES_DEPTH"],
+                )
         else:
             depth = MarketDepthReport(
                 data_status=DataStatus.NOT_CONFIGURED,
@@ -695,10 +818,11 @@ class ResearchCoordinator:
             primary_window, quote, calendar_state, depth,
             cross_market_available=cross_market_available,
             data_quality=data_quality,
+            activity_history=activity_history,
         )
 
     @staticmethod
-    def _professional_bots(now: datetime, report: ProfessionalResearchReport) -> list[ResearchBotReport]:
+    def _professional_bots(now: datetime, report: ProfessionalResearchReport, *, legacy_flow_status: bool = False) -> list[ResearchBotReport]:
         def bot_state(state: str) -> str:
             if state == "UNAVAILABLE":
                 return "BLOCKED"
@@ -710,7 +834,6 @@ class ResearchCoordinator:
         momentum = report.volume_momentum
         depth = report.market_depth
         risk = report.risk_engine
-        flow_status = DataStatus.LIVE if report.estimated_order_flow.data_status == DataStatus.LIVE else report.estimated_order_flow.data_status
         return [
             ResearchBotReport(
                 bot_id="liquidity", label="Liquidity reversal analyst", source="MT5_COMPLETED_CANDLES",
@@ -735,7 +858,9 @@ class ResearchCoordinator:
             ),
             ResearchBotReport(
                 bot_id="order_flow", label="Order-flow analyst", source="LICENSED_FUTURES_PROVIDER_REQUIRED",
-                data_status=flow_status if depth.source_category.value == "UNAVAILABLE" else depth.data_status,
+                data_status=(report.estimated_order_flow.data_status if legacy_flow_status and depth.source_category.value == "UNAVAILABLE"
+                             else depth.data_status if depth.data_status != DataStatus.LIVE or depth.source_category.value != "UNAVAILABLE"
+                             else DataStatus.NOT_CONFIGURED),
                 state="BLOCKED" if depth.source_category.value == "UNAVAILABLE" else "OBSERVING", updated_at_utc=now,
                 summary="Estimated delta is separated from genuine futures executed flow, footprint and market depth.",
                 skills=["Estimated delta", "Session CVD", "Footprint gate", "Depth provenance"],
@@ -766,7 +891,7 @@ class ResearchCoordinator:
         ]
 
     @staticmethod
-    def _momentum_bot(now: datetime, chart: ChartEvidence | None) -> ResearchBotReport:
+    def _momentum_bot(now: datetime, chart: ChartEvidence | None, *, legacy_readings: bool = False) -> ResearchBotReport:
         primary = chart.primary if chart else None
         indicators = primary.indicators if primary else None
         if not indicators:
@@ -777,11 +902,19 @@ class ResearchCoordinator:
                 skills=["EMA", "RSI", "MACD", "ADX", "ATR", "Disagreement detection"],
                 reason_codes=["MOMENTUM_HISTORY_INSUFFICIENT"], evidence_count=0,
             )
-        directional_parts = [
-            "EMA+" if indicators.ema_20 is not None and indicators.ema_60 is not None and indicators.ema_20 > indicators.ema_60 else "EMA-",
-            "MACD+" if (indicators.macd_histogram or 0) > 0 else "MACD-",
-            "RSI+" if (indicators.rsi_14 or 50) >= 55 else "RSI-" if (indicators.rsi_14 or 50) <= 45 else "RSI neutral",
-        ]
+        if legacy_readings:
+            # Exact v8 descriptions are retained only to replay frozen historical decisions.
+            directional_parts = [
+                "EMA+" if indicators.ema_20 is not None and indicators.ema_60 is not None and indicators.ema_20 > indicators.ema_60 else "EMA-",
+                "MACD+" if (indicators.macd_histogram or 0) > 0 else "MACD-",
+                "RSI+" if (indicators.rsi_14 or 50) >= 55 else "RSI-" if (indicators.rsi_14 or 50) <= 45 else "RSI neutral",
+            ]
+        else:
+            directional_parts = [
+                "EMA unavailable" if indicators.ema_20 is None or indicators.ema_60 is None else "EMA+" if indicators.ema_20 > indicators.ema_60 else "EMA-" if indicators.ema_20 < indicators.ema_60 else "EMA neutral",
+                "MACD unavailable" if indicators.macd_histogram is None else "MACD+" if indicators.macd_histogram > 0 else "MACD-" if indicators.macd_histogram < 0 else "MACD neutral",
+                "RSI unavailable" if indicators.rsi_14 is None else "RSI+" if indicators.rsi_14 >= 55 else "RSI-" if indicators.rsi_14 <= 45 else "RSI neutral",
+            ]
         return ResearchBotReport(
             bot_id="momentum", label="Momentum analyst", source="MT5", data_status=DataStatus.LIVE,
             state="OBSERVING", source_timestamp_utc=primary.source_timestamp_utc, updated_at_utc=now,
@@ -822,8 +955,9 @@ class ResearchCoordinator:
         chart: ChartEvidence | None,
         quality: DataQualityReport,
         calendar_state: str,
+        *, runtime_state: dict | None = None,
     ) -> StrategyEnsemble:
-        promotion = str(read_operations_status(self.database_path)["model_promotion_state"])
+        promotion = str((runtime_state["operations"] if runtime_state is not None else read_operations_status(self.database_path))["model_promotion_state"])
         if not chart:
             votes = self._abstaining_votes("MULTI_TIMEFRAME_EVIDENCE_UNAVAILABLE")
             return StrategyEnsemble(votes=votes, model_promotion_state=promotion, reason_codes=["MULTI_TIMEFRAME_EVIDENCE_UNAVAILABLE", "ENSEMBLE_ABSTENTION", "NO_ORDER_EXECUTION"])
@@ -857,7 +991,7 @@ class ResearchCoordinator:
             StrategyVote(strategy_id="MOMENTUM_ALIGNMENT", strategy_version="momentum-alignment-v1", decision=momentum_decision, reason_codes=["EMA_RSI_MACD_ADX_COMPLETED_CANDLES", "ABSTAIN_ON_DISAGREEMENT"]),
             StrategyVote(strategy_id="RANGE_BREAKOUT", strategy_version="range-breakout-v2", decision=range_decision, reason_codes=range_reasons),
         ]
-        configured = read_strategy_settings(self.database_path, symbol=symbol)
+        configured = runtime_state["strategy_settings"] if runtime_state is not None else read_strategy_settings(self.database_path, symbol=symbol)
         votes = [
             vote.model_copy(update={
                 "decision": "ABSTAIN",
@@ -900,8 +1034,8 @@ class ResearchCoordinator:
             StrategyVote(strategy_id="RANGE_BREAKOUT", strategy_version="range-breakout-v2", decision="ABSTAIN", reason_codes=[reason]),
         ]
 
-    def _chart_bot(self, symbol: str | None, now: datetime) -> tuple[ResearchBotReport, Candle | None, ChartEvidence | None]:
-        assessments = tuple(self._timeframe_assessment(symbol, spec, now=now) for spec in TIMEFRAME_SPECS)
+    def _chart_bot(self, symbol: str | None, now: datetime, *, reader=None, evidence_count: int | None = None, activity_baseline: bool = False) -> tuple[ResearchBotReport, Candle | None, ChartEvidence | None]:
+        assessments = tuple(self._timeframe_assessment(symbol, spec, now=now, reader=reader, activity_baseline=activity_baseline and spec.timeframe == "M5") for spec in TIMEFRAME_SPECS)
         unavailable = next((assessment for assessment in assessments if assessment.data_status != DataStatus.LIVE), None)
         public_evidence = self._public_timeframe_evidence_from_assessments(assessments)
 
@@ -969,16 +1103,17 @@ class ResearchCoordinator:
                     "MULTI_TIMEFRAME_COMPLETED_CANDLES_ONLY", "CONFIRMATION_TIMESTAMPS_RETAINED",
                     "DESCRIPTIVE_CONTEXT_ONLY", "NOT_A_TRADE_SIGNAL",
                 ],
-                evidence_count=count_research_evidence(self.database_path, symbol),
+                evidence_count=evidence_count if evidence_count is not None else count_research_evidence(self.database_path, symbol),
             ),
             primary.anchor,
             chart_evidence,
         )
 
-    def _timeframe_assessment(self, symbol: str | None, spec: TimeframeSpec, *, now: datetime | None = None) -> TimeframeAssessment:
+    def _timeframe_assessment(self, symbol: str | None, spec: TimeframeSpec, *, now: datetime | None = None, reader=None, activity_baseline: bool = False) -> TimeframeAssessment:
         requested_completed_candles = spec.required_completed_candles + spec.indicator_warmup_candles
         try:
-            status, reasons, candles = self.adapter.candles(symbol, spec.timeframe, requested_completed_candles + 1)
+            read_count = max(requested_completed_candles, ACTIVITY_BASELINE_BARS) if activity_baseline else requested_completed_candles
+            status, reasons, candles = (reader or self.adapter).candles(symbol, spec.timeframe, read_count + 1)
         except Exception as error:
             return TimeframeAssessment(spec=spec, data_status=DataStatus.SOURCE_ERROR, reason_codes=("TIMEFRAME_READ_FAILED", type(error).__name__), completed_candles=0, source_timestamp_utc=None)
         completed = [candle for candle in candles if candle.completed]
@@ -1093,6 +1228,7 @@ class ResearchCoordinator:
                 active_fair_value_gaps=active_gaps,
             ),
             window=tuple(window),
+            activity_window=tuple(completed[-ACTIVITY_BASELINE_BARS:]) if activity_baseline else (),
             setup_kind=setup_kind,
             setup_known_at_utc=setup_known_at,
             invalidation_price=invalidation if setup_kind else None,

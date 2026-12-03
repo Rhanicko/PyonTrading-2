@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../services/api";
 import type { WalkForwardMetrics, WalkForwardValidation } from "../types/api";
 
@@ -8,29 +8,64 @@ function observedPoints(metrics: WalkForwardMetrics): string {
   return metrics.net_points === null ? "Unavailable" : pointFormat.format(metrics.net_points).replace("-", "−");
 }
 
-export function WalkForwardPanel({ hidden }: { hidden: boolean }) {
+interface Props { hidden: boolean; broker: string | null; symbol: string | null; operatorToken?: string; }
+
+export function WalkForwardPanel(props: Props) {
+  // Remount before displaying anything from another broker/symbol, including pending results.
+  return <ScopedWalkForwardPanel key={JSON.stringify([props.broker, props.symbol])} {...props} />;
+}
+
+function ScopedWalkForwardPanel({ hidden, broker, symbol, operatorToken = "" }: Props) {
   const [result, setResult] = useState<WalkForwardValidation | null>(null);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [progress, setProgress] = useState<WalkForwardValidation | null>(null);
+  const [clock, setClock] = useState({ started: 0, now: 0 });
+  const flight = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setClock((value) => ({ ...value, now: Date.now() })), 1_000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+  const sourceStart = Date.parse(progress?.job_started_at_utc ?? "");
+  const elapsed = Math.max(0, Math.floor((clock.now - (Number.isFinite(sourceStart) ? sourceStart : clock.started)) / 1_000));
+
+  useEffect(() => () => {
+    flight.current?.abort();
+    flight.current = null;
+    setRunning(false);
+  }, [hidden]);
 
   const run = async () => {
+    if (hidden || !broker || !symbol || flight.current) return;
+    const controller = new AbortController();
+    flight.current = controller;
     setRunning(true);
     setError(null);
     setResult(null);
+    setProgress(null);
+    setClock({ started: Date.now(), now: Date.now() });
     try {
-      setResult(await api.validateArchive());
+      const next = await api.validateArchive(controller.signal, (job) => {
+        if (!controller.signal.aborted) setProgress(job);
+      }, operatorToken);
+      if (controller.signal.aborted) return;
+      if (next.broker_server !== broker || next.symbol !== symbol) throw new Error("BROKER_SOURCE_CHANGED_RETRY_VALIDATION");
+      setResult(next);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "ARCHIVE_VALIDATION_FAILED");
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "ARCHIVE_VALIDATION_FAILED");
     } finally {
-      setRunning(false);
+      if (flight.current === controller) { flight.current = null; setRunning(false); }
     }
   };
 
   return <article className="panel lower-card walk-forward-card" aria-label="Full archive hold-out validation" hidden={hidden}>
     <span className="eyebrow">OUT-OF-SAMPLE RESEARCH</span>
-    <div className="backtest-heading"><h2>Full archive hold-out validation</h2><button type="button" className="analyze-button" onClick={() => void run()} disabled={running}>{running ? "Validating…" : "Validate full archive"}</button></div>
+    <div className="backtest-heading"><h2>Full archive hold-out validation</h2><button type="button" className="analyze-button" onClick={() => void run()} disabled={running || !broker || !symbol}>{running ? "Validating…" : "Validate full archive"}</button></div>
+    {(!broker || !symbol) && <p>A verified broker and symbol are required before validating their archive.</p>}
     <p>Chronological 60/20/20 split with three expanding walk-forward checks before the final hold-out. Holding period is selected on training bars only. Trials within each strategy do not overlap.</p>
-    {running && <p role="status">Reading completed broker candles and validating strategies…</p>}
+    {running && <div className="archive-job-status" role="status"><span>Full archive · background validation</span><strong aria-live="off" title="Elapsed time, not an estimated completion time">{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, "0")} elapsed</strong><progress aria-label="Archive validation progress" /><small>The complete broker archive is being checked. Other views stay available; leaving this view stops waiting, not the background job. Retry to rejoin it.</small></div>}
     {error && <p className="module-error" role="alert">Validation failed: {error}</p>}
     {result && <>
       {result.cache_hit && <p>Reused unchanged archive result. The quote status was checked again.</p>}

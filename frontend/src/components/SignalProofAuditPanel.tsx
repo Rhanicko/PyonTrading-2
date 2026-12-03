@@ -21,6 +21,7 @@ export function SignalProofAuditPanel({ summary, hidden }: { summary?: Validatio
       </dl>
       <p className="proof-audit-outcome">{typeof heldOut === "number" && typeof heldOutMatches === "number"
         ? `${heldOutMatches} of ${heldOut} held-out directional matches` : "Held-out direction labels unavailable"} · {summary?.cost_status.replaceAll("_", " ").toLowerCase() ?? "cost status unavailable"}. Direction alone is not net profit.</p>
+      {summary?.reason_codes.includes("UNSCOPED_OVERLAPPING_LABELS_NOT_VALIDATION") && <p>Legacy candidates may overlap and mix strategy versions; broker identity was not retained. Counts are descriptive, not an independent accuracy test.</p>}
       <div className="proof-audit-blockers">
         <strong>Most frequent failed checks</strong>
         {audit.failed_checks.length ? <ul>{audit.failed_checks.slice(0, 5).map((check) =>

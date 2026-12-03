@@ -6,6 +6,10 @@ type ViewportStorage = Pick<Storage, "getItem" | "setItem">;
 export const DEFAULT_VISIBLE_BARS = 108;
 export const DEFAULT_RIGHT_OFFSET_BARS = 28;
 
+export function activityPaneHeight(chartHeight: number): number {
+  return Math.min(96, Math.max(52, Math.round(chartHeight * 0.18)));
+}
+
 export function chartViewportStorageKey({ brokerServer, symbol, timeframe }: ChartViewportIdentity): string {
   return ["pyontrading", "chart", "viewport", "v3", brokerServer ?? "UNAVAILABLE", symbol ?? "UNAVAILABLE", timeframe]
     .map(encodeURIComponent)

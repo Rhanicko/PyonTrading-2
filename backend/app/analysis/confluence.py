@@ -5,7 +5,7 @@ from datetime import datetime
 from app.schemas.market import ConfirmationStage, DataStatus, TimeframeEvidence, TopDownValidation
 
 
-def validate_top_down(evidence: list[TimeframeEvidence], *, observed_at: datetime, risk_clear: bool) -> TopDownValidation:
+def validate_top_down(evidence: list[TimeframeEvidence], *, observed_at: datetime, risk_clear: bool, legacy_reason_codes: bool = False) -> TopDownValidation:
     """Separate required top-down evidence from optional timing; no probability or order authority."""
     by_frame = {item.timeframe: item for item in evidence}
     h4 = by_frame.get("H4")
@@ -26,7 +26,7 @@ def validate_top_down(evidence: list[TimeframeEvidence], *, observed_at: datetim
             invalidation_price=items[0].invalidation_price if items[0] and name in {"SETUP", "TRIGGER"} else None,
             reason_codes=[
                 "COMPLETED_CANDLES_ONLY",
-                "TIMEFRAME_SOURCE_UNAVAILABLE" if not available else "DIRECTION_CONFLICT" if not aligned else "CONFIRMED_CLOSE_SETUP" if setup_known else "AWAITING_COMPLETED_SETUP",
+                "TIMEFRAME_SOURCE_UNAVAILABLE" if not available else "NO_DIRECTION_ESTABLISHED" if direction == "NONE" and not legacy_reason_codes else "DIRECTION_CONFLICT" if not aligned else "CONFIRMED_CLOSE_SETUP" if setup_known else "AWAITING_COMPLETED_SETUP",
                 *(["OPTIONAL_TIMING_CANNOT_OVERRIDE_HIGHER_TIMEFRAMES"] if name == "TIMING" else []),
             ],
         ))

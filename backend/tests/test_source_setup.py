@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from app.schemas.market import Candle, ConnectionResponse, CrossMarketFeature, DataStatus, MarketDepthReport, QuoteResponse
 from app.services.source_setup import SourceSetupService
 from app.storage.database import store_completed_candles
@@ -116,3 +118,109 @@ def test_source_setup_keeps_capability_response_available_when_optional_sources_
     assert capabilities["USD_CALENDAR"].data_status == DataStatus.SOURCE_ERROR
     assert capabilities["CROSS_MARKET_CONTEXT"].state == "ACTION_REQUIRED"
     assert any(code.startswith("MT5_BROKER_DEPTH_CHECK_FAILED") for code in capabilities["BROKER_DEPTH"].reason_codes)
+
+
+def test_source_check_exposes_stale_quote_even_with_connected_terminal_and_readable_history(tmp_path):
+    class Adapter(SetupAdapter):
+        def quote(self, symbol):
+            return super().quote(symbol).model_copy(update={
+                "data_status": DataStatus.STALE, "reason_codes": ["TICK_TOO_OLD"],
+            })
+
+    response = SourceSetupService(Adapter(), SetupCalendar(), tmp_path / "research.db").snapshot("XAUUSD")
+    capabilities = {item.source_id: item for item in response.capabilities}
+    assert response.data_status == DataStatus.STALE
+    assert capabilities["MT5_TERMINAL"].state == "READY"
+    assert capabilities["BROKER_CANDLES"].state == "READY"
+    assert capabilities["BROKER_QUOTE"].state == "ACTION_REQUIRED"
+    assert capabilities["BROKER_QUOTE"].data_status == DataStatus.STALE
+    assert "TICK_TOO_OLD" in capabilities["BROKER_QUOTE"].reason_codes
+
+
+def test_source_check_distinguishes_optional_inputs_from_required_publication_sources(tmp_path):
+    response = SourceSetupService(SetupAdapter(), SetupCalendar(), tmp_path / "research.db").snapshot("XAUUSD")
+    capabilities = {item.source_id: item for item in response.capabilities}
+    assert {key for key, item in capabilities.items() if item.requirement == "REQUIRED"} == {
+        "MT5_TERMINAL", "BROKER_QUOTE", "BROKER_CANDLES", "USD_CALENDAR",
+    }
+    assert capabilities["BROKER_TICK_ACTIVITY"].requirement == "SUPPORTING"
+    assert capabilities["CROSS_MARKET_CONTEXT"].state == "UNAVAILABLE"
+    assert capabilities["LICENSED_FUTURES_FLOW"].state == "UNAVAILABLE"
+    assert capabilities["LICENSED_FUTURES_FLOW"].requirement == "OPTIONAL"
+
+
+def test_context_read_failure_is_not_reported_as_unconfigured(tmp_path):
+    response = SourceSetupService(
+        SetupAdapter(), SetupCalendar(), tmp_path / "research.db", FailingContext(),
+    ).snapshot("XAUUSD")
+    context = next(item for item in response.capabilities if item.source_id == "CROSS_MARKET_CONTEXT")
+    assert context.data_status == DataStatus.SOURCE_ERROR
+    assert context.state == "ACTION_REQUIRED"
+    assert "check failed" in context.summary
+    assert "CROSS_MARKET_SYMBOL_NOT_CONFIGURED" not in context.reason_codes
+
+
+def test_partial_context_does_not_hide_a_configured_but_failed_source(tmp_path):
+    class Context(SetupContext):
+        def snapshot(self):
+            return [*super().snapshot(), CrossMarketFeature(
+                key="WTI", configured_symbol="OIL", data_status=DataStatus.STALE,
+                summary="Old oil quote.", reason_codes=["TICK_TOO_OLD"],
+            )]
+
+    response = SourceSetupService(SetupAdapter(), SetupCalendar(), tmp_path / "research.db", Context()).snapshot("XAUUSD")
+    context = next(item for item in response.capabilities if item.source_id == "CROSS_MARKET_CONTEXT")
+    assert context.state == "ACTION_REQUIRED"
+    assert context.requirement == "OPTIONAL"
+    assert "WTI" in context.summary
+    assert "TICK_TOO_OLD" in context.reason_codes
+
+
+@pytest.mark.parametrize("failed_method", ["connection", "quote", "candles"])
+def test_core_provider_exception_keeps_other_source_diagnostics_inspectable(tmp_path, failed_method):
+    adapter = SetupAdapter()
+
+    def fail(*_args):
+        raise RuntimeError("private provider failure")
+
+    setattr(adapter, failed_method, fail)
+    response = SourceSetupService(adapter, SetupCalendar(), tmp_path / "research.db").snapshot("XAUUSD")
+    capabilities = {item.source_id: item for item in response.capabilities}
+    failed_id = {"connection": "MT5_TERMINAL", "quote": "BROKER_QUOTE", "candles": "BROKER_CANDLES"}[failed_method]
+    assert capabilities[failed_id].data_status == DataStatus.SOURCE_ERROR
+    assert capabilities[failed_id].state == "ACTION_REQUIRED"
+    assert capabilities["USD_CALENDAR"].state == "READY"
+    assert "private provider failure" not in response.model_dump_json()
+
+
+def test_source_check_discards_broker_checks_when_the_terminal_source_changes_mid_read(tmp_path):
+    class SwitchingAdapter(SetupAdapter):
+        checks = 0
+
+        def connection(self, symbol):
+            self.checks += 1
+            return super().connection(symbol).model_copy(update={
+                "broker_server": "MetaQuotes-Demo" if self.checks == 1 else "Other-Broker",
+            })
+
+    result = SourceSetupService(SwitchingAdapter(), SetupCalendar(), tmp_path / "research.db").snapshot("XAUUSD")
+    assert result.data_status == DataStatus.SOURCE_ERROR
+    assert result.broker_server is None
+    assert result.archives == []
+    for item in result.capabilities:
+        if item.source_id in {"BROKER_QUOTE", "BROKER_CANDLES", "BROKER_TICK_ACTIVITY", "BROKER_DEPTH"}:
+            assert item.state != "READY"
+            assert "SOURCE_SCOPE_CHANGED_DURING_CHECK" in item.reason_codes
+    assert next(item for item in result.capabilities if item.source_id == "USD_CALENDAR").state == "READY"
+
+
+def test_archive_read_error_does_not_remove_live_source_diagnostics(tmp_path, monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("private database error")
+
+    monkeypatch.setattr("app.services.source_setup.read_completed_archive_coverage", fail)
+    result = SourceSetupService(SetupAdapter(), SetupCalendar(), tmp_path / "research.db").snapshot("XAUUSD")
+    assert result.archives == []
+    assert "ARCHIVE_CAPABILITY_CHECK_FAILED_RUNTIMEERROR" in result.reason_codes
+    assert next(item for item in result.capabilities if item.source_id == "BROKER_QUOTE").state == "READY"
+    assert "private database error" not in result.model_dump_json()

@@ -111,6 +111,76 @@ def test_websocket_open_reports_the_last_observed_broker_state():
     assert socket.events[0]["payload"]["reason_codes"] == ["BROKER_SESSION_CLOSED"]
 
 
+def test_a_stalled_browser_cannot_hold_healthy_clients_or_broadcast_forever(monkeypatch):
+    import app.services.live as live_module
+    monkeypatch.setattr(live_module, "CLIENT_SEND_TIMEOUT_SECONDS", .03, raising=False)
+
+    async def scenario():
+        class StalledSocket(FakeSocket):
+            async def send_json(self, event):
+                await asyncio.Event().wait()
+
+        service = LiveService(FakeAdapter([]), "XAUUSD")
+        healthy, stalled = FakeSocket(), StalledSocket()
+        service.clients.update([healthy, stalled])
+        await asyncio.wait_for(service.broadcast("quote", {"data_status": "LIVE"}), timeout=.3)
+        assert [event["type"] for event in healthy.events] == ["quote"]
+        assert stalled not in service.clients
+        assert healthy in service.clients
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_broadcasts_never_overlap_writes_to_the_same_socket():
+    async def scenario():
+        class SerialSocket(FakeSocket):
+            def __init__(self):
+                super().__init__()
+                self.writing = False
+
+            async def send_json(self, event):
+                assert not self.writing, "Concurrent WebSocket writes can reorder updates"
+                self.writing = True
+                await asyncio.sleep(.01)
+                self.events.append(event)
+                self.writing = False
+
+        service = LiveService(FakeAdapter([]), "XAUUSD")
+        socket = SerialSocket()
+        service.clients.add(socket)
+        await asyncio.gather(service.broadcast("quote", {}), service.broadcast("research_reviewed", {}))
+        assert len(socket.events) == 2
+        assert socket.events[0]["sequence"] < socket.events[1]["sequence"]
+
+    asyncio.run(scenario())
+
+
+def test_provider_exception_immediately_withdraws_the_cached_live_quote():
+    async def scenario():
+        class FailedAdapter(FakeAdapter):
+            def quote(self, symbol):
+                raise RuntimeError("Terminal unavailable")
+
+        service = LiveService(FailedAdapter([]), "XAUUSD")
+        service.latest_quote = QuoteResponse(symbol="XAUUSD", observed_at_utc=datetime.now(UTC),
+            source_timestamp_utc=datetime.now(UTC), bid=4100, ask=4100.2, data_status=DataStatus.LIVE)
+        socket = FakeSocket()
+        service.clients.add(socket)
+        task = asyncio.create_task(service._poll())
+        try:
+            for _ in range(50):
+                if socket.events:
+                    break
+                await asyncio.sleep(.005)
+            assert socket.events[0]["type"] == "provider_status"
+            assert service.latest_quote.data_status == DataStatus.SOURCE_ERROR
+            assert "QUOTE_POLLER_ERROR" in service.latest_quote.reason_codes
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
 def test_symbol_change_discards_an_inflight_candle_window():
     import threading
 
@@ -184,3 +254,48 @@ def test_symbol_change_discards_an_inflight_quote():
                 pass
 
     asyncio.run(exercise())
+
+
+def test_live_start_is_idempotent_and_cannot_leave_an_orphan_poller():
+    async def scenario():
+        service = LiveService(FakeAdapter([]), "XAUUSD")
+        async def idle():
+            await asyncio.Event().wait()
+        service._poll = idle
+        await service.start()
+        first = service._task
+        try:
+            await service.start()
+            assert service._task is first
+        finally:
+            first.cancel()
+            service._task.cancel()
+            await asyncio.gather(first, service._task, return_exceptions=True)
+    asyncio.run(scenario())
+
+
+def test_failure_from_previous_symbol_cannot_poison_the_new_source():
+    import threading
+    entered, release = threading.Event(), threading.Event()
+    class FailedOldAdapter(FakeAdapter):
+        def quote(self, symbol):
+            entered.set()
+            release.wait(timeout=1)
+            raise RuntimeError("Old-symbol read failed")
+
+    async def scenario():
+        service = LiveService(FailedOldAdapter([]), "XAUUSD")
+        socket = FakeSocket()
+        service.clients.add(socket)
+        task = asyncio.create_task(service._poll())
+        try:
+            assert await asyncio.to_thread(entered.wait, 1)
+            service.set_configured_symbol("XAUUSD.a")
+            release.set()
+            await asyncio.sleep(.04)
+            assert socket.events == []
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(scenario())

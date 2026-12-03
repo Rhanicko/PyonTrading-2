@@ -13,6 +13,7 @@ def assess_data_quality(
     *,
     timeframe: timedelta,
     now: datetime | None = None,
+    strict_spread: bool = True,
 ) -> DataQualityReport:
     """Evaluate observable MT5 input integrity without manufacturing a quality score."""
     checked_at = now or datetime.now(UTC)
@@ -37,13 +38,18 @@ def assess_data_quality(
         reasons.append("SPREAD_ABOVE_RECENT_MEDIAN")
     if baseline is None:
         reasons.append("SPREAD_HISTORY_UNAVAILABLE")
+    if strict_spread:
+        if quote.spread_points is None:
+            reasons.append("SPREAD_CURRENT_UNAVAILABLE")
+        if baseline is not None and baseline <= 0:
+            reasons.append("SPREAD_BASELINE_UNUSABLE")
     if quote.timestamp_normalized:
         reasons.append("BROKER_CLOCK_OFFSET_RETAINED")
 
     if quote.data_status != DataStatus.LIVE:
         status = "BLOCK"
         broker_session_state = "STALE_OR_CLOSED" if quote.data_status in {DataStatus.STALE, DataStatus.MARKET_CLOSED} else "UNAVAILABLE"
-    elif gaps or spread_state == "ELEVATED":
+    elif gaps or spread_state == "ELEVATED" or (strict_spread and spread_state == "UNAVAILABLE"):
         status = "WATCH"
         broker_session_state = "LIVE_QUOTE"
     else:

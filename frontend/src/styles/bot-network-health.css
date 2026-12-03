@@ -1,0 +1,20 @@
+.bot-worker-health { grid-column: 1 / -1; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-raised); }
+.bot-worker-health > div { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+.bot-worker-health strong { color: var(--ink); font-size: 15px; }
+.bot-worker-health span { color: var(--muted); font-size: 12px; }
+.bot-worker-health p { margin: 8px 0; max-width: 85ch; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.bot-worker-health button, .bot-capability-note button { padding: 8px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--accent); font: inherit; font-size: 13px; cursor: pointer; }
+.bot-worker-health button:focus-visible, .bot-capability-note button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.bot-network .bot-card summary strong { white-space: normal; font-size: 14px; }
+.bot-network .bot-card { align-self: start; }
+.bot-network .bot-health-label { font-family: inherit; font-size: 12px; line-height: 1.5; color: var(--muted); }
+.bot-network .bot-card p, .bot-network .bot-facts li { font-size: 13px; overflow-wrap: anywhere; }
+.bot-network .bot-card .bot-capability-note { padding: 10px; background: var(--surface-raised); border-radius: 7px; color: var(--ink); }
+.bot-capability-note button { margin-top: 8px; }
+.bot-network .bot-evaluation-time, .bot-network .bot-card .bot-reason-codes { font-size: 11px; color: var(--muted); }
+.bot-network .bot-card > :last-child { margin-bottom: 12px; }
+.bot-contribution-ledger { grid-column: 1 / -1; border: 1px solid var(--line); border-radius: 10px; padding: 14px; background: var(--surface); }
+.bot-contribution-ledger h3 { font-size: 17px; margin: 0 0 10px; }
+.bot-contribution-ledger h4 { color: var(--accent); font-size: 14px; margin: 16px 0 8px; }
+.bot-contribution-ledger p { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.bot-contribution-ledger small { display: block; color: var(--muted); font-size: 12px; }

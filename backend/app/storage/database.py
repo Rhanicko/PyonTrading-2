@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from app.storage.connection import in_unit_of_work, transaction
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,8 +23,10 @@ MAX_FUTURE_SOURCE_SECONDS = 60
 
 
 def initialize_database(path: Path) -> None:
+    if in_unit_of_work(path):
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at_utc TEXT NOT NULL)")
@@ -62,6 +65,19 @@ def initialize_database(path: Path) -> None:
         )
         connection.execute("CREATE INDEX IF NOT EXISTS idx_backtest_runs_recent ON backtest_runs(created_at_utc DESC)")
         _apply_research_pipeline_migrations(connection)
+        from app.storage.intelligence import migrate
+        migrate(connection)
+        from app.storage.official_documents import migrate as migrate_documents, migrate_text_evidence
+        migrate_documents(connection)
+        migrate_text_evidence(connection)
+        from app.storage.source_evidence import migrate as migrate_source_evidence
+        migrate_source_evidence(connection)
+        if not connection.execute("SELECT 1 FROM schema_migrations WHERE version=18").fetchone():
+            connection.execute("CREATE TABLE IF NOT EXISTS research_job_failures ("
+                               "id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL, symbol TEXT NOT NULL, "
+                               "anchor_time_utc TEXT NOT NULL, completed_at_utc TEXT NOT NULL, reason_codes_json TEXT NOT NULL)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_research_job_failures_scope ON research_job_failures(symbol, id DESC)")
+            connection.execute("INSERT INTO schema_migrations(version, applied_at_utc) VALUES (18, ?)", (datetime.now(UTC).isoformat(),))
         connection.commit()
 
 
@@ -430,7 +446,7 @@ def _create_strategy_configuration_table(connection: sqlite3.Connection) -> None
 
 def read_settings(path: Path) -> dict[str, str]:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         return dict(connection.execute("SELECT key, value FROM local_settings").fetchall())
 
 
@@ -439,7 +455,7 @@ def read_strategy_settings(path: Path, *, symbol: str | None) -> dict[str, dict[
     if not symbol:
         return {}
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         rows = connection.execute(
             "SELECT strategy_id, enabled, updated_at_utc FROM research_strategy_settings "
             "WHERE symbol = ? ORDER BY strategy_id ASC",
@@ -458,7 +474,7 @@ def write_strategy_setting(path: Path, *, symbol: str, strategy_id: str, enabled
     """Upsert one local owner decision using a forward-only settings record."""
     initialize_database(path)
     now = datetime.now(UTC)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "INSERT INTO research_strategy_settings(symbol, strategy_id, enabled, updated_at_utc) "
             "VALUES (?, ?, ?, ?) ON CONFLICT(symbol, strategy_id) DO UPDATE SET "
@@ -486,11 +502,27 @@ def record_signal_history(
     input_fingerprint: str,
     reason_codes: list[str],
     payload: dict[str, Any],
-) -> None:
+    publication_deadline_utc: datetime | None = None,
+    quote_observed_at_utc: datetime | None = None,
+    publication_tick_timestamp_utc: datetime | None = None,
+) -> bool:
     """Persist a user-visible research result without changing its evidence payload."""
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
-        connection.execute(
+    with transaction(path) as connection:
+        if publication_deadline_utc is not None:
+            # Acquire the write lock BEFORE rechecking clock and controls, so a
+            # lock wait or an acknowledged pause cannot publish an obsolete alert.
+            if not in_unit_of_work(path):
+                connection.execute("BEGIN IMMEDIATE")
+            provided_at_utc = datetime.now(UTC)
+            controls = dict(connection.execute("SELECT key, value FROM research_operations_controls").fetchall())
+            if (quote_observed_at_utc is None or publication_tick_timestamp_utc is None or provided_at_utc >= publication_deadline_utc
+                or not -2 <= (provided_at_utc - quote_observed_at_utc).total_seconds() <= 5
+                or not 0 <= (provided_at_utc - publication_tick_timestamp_utc).total_seconds() <= 5
+                or controls.get("paper_kill_switch", "false").lower() == "true"
+                or controls.get("research_pipeline_enabled", "true").lower() != "true"):
+                return False
+        inserted = connection.execute(
             "INSERT INTO signal_history("
             "signal_id, provided_at_utc, symbol, source, source_timestamp_utc, data_status, analysis_mode, "
             "decision, market_context, summary, event_risk_state, paper_status, input_fingerprint, "
@@ -505,12 +537,13 @@ def record_signal_history(
             ),
         )
         connection.commit()
+        return inserted.rowcount == 1
 
 
 def read_pending_signal_followups(path: Path, *, symbol: str, limit: int = 1_000) -> list[dict[str, Any]]:
     """Find automatic signals whose 12-bar directional movement is not yet observed."""
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.row_factory = sqlite3.Row
         records = connection.execute(
             "SELECT signal_id, decision, payload_json FROM signal_history AS signal "
@@ -544,7 +577,7 @@ def record_signal_followup(
 ) -> None:
     """Freeze a broker-matched, completed-M5 close comparison once per signal."""
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute(
             "INSERT INTO signal_forward_outcomes("
@@ -559,17 +592,28 @@ def record_signal_followup(
         connection.commit()
 
 
-def read_recent_signal_history(path: Path, *, symbol: str | None, limit: int) -> list[dict[str, Any]]:
+def read_recent_signal_history(path: Path, *, symbol: str | None, limit: int, offset: int = 0,
+                               broker_server: str | None = None, signal_id: str | None = None) -> list[dict[str, Any]]:
     """Return a compact audit view; the exact immutable evidence stays in payload_json."""
     initialize_database(path)
-    clause = " WHERE symbol = ?" if symbol is not None else ""
-    parameters: tuple[Any, ...] = (symbol, limit) if symbol is not None else (limit,)
-    with sqlite3.connect(path) as connection:
+    filters, params = [], []
+    if signal_id is not None:
+        filters.append("signal_id = ?")
+        params.append(signal_id)
+    if symbol is not None:
+        filters.append("symbol = ?")
+        params.append(symbol)
+    if broker_server is not None:
+        filters.append("(analysis_mode != 'AUTOMATIC_RESEARCH_WATCH_V1' OR json_extract(payload_json, '$.broker_server') = ?)")
+        params.append(broker_server)
+    clause = " WHERE " + " AND ".join(filters) if filters else ""
+    parameters: tuple[Any, ...] = (*params, limit, offset)
+    with transaction(path) as connection:
         connection.row_factory = sqlite3.Row
         records = connection.execute(
             "SELECT signal_id, provided_at_utc, symbol, source, source_timestamp_utc, data_status, analysis_mode, "
             "decision, market_context, summary, event_risk_state, paper_status, input_fingerprint, reason_codes_json, payload_json "
-            "FROM signal_history" + clause + " ORDER BY provided_at_utc DESC, signal_id DESC LIMIT ?",
+            "FROM signal_history" + clause + " ORDER BY provided_at_utc DESC, signal_id DESC LIMIT ? OFFSET ?",
             parameters,
         ).fetchall()
         signal_ids = [record["signal_id"] for record in records]
@@ -593,6 +637,7 @@ def read_recent_signal_history(path: Path, *, symbol: str | None, limit: int) ->
             "signal_kind": "AUTOMATIC" if automatic else "ON_DEMAND",
             "broker_server": payload.get("broker_server") if automatic else None,
             "feature_set_version": payload.get("feature_set_version") if automatic else None,
+            "case_context": payload.get("case_context") if automatic else None,
             "reference_levels": watch.get("reference_levels") if isinstance(watch, dict) else None,
             "signal_proof": watch.get("signal_proof") if isinstance(watch, dict) else None,
             "expires_at_utc": watch.get("expires_at_utc") if isinstance(watch, dict) else None,
@@ -601,9 +646,28 @@ def read_recent_signal_history(path: Path, *, symbol: str | None, limit: int) ->
     return entries
 
 
+def read_signal_candle_window(path: Path, *, symbol: str, broker_server: str, timeframe: str,
+                             start: datetime, end: datetime, limit: int = 61) -> list[Any]:
+    """Bounded immutable archive read for one source-specific level observation."""
+    from app.schemas.market import Candle
+
+    if not broker_server or timeframe not in {"M1", "M5"} or end <= start or not 1 <= limit <= 1441:
+        return []
+    with transaction(path) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            "SELECT open_time_utc, open, high, low, close, tick_volume FROM market_candles "
+            "WHERE source = 'MT5' AND broker_server = ? AND symbol = ? AND timeframe = ? "
+            "AND open_time_utc >= ? AND open_time_utc < ? ORDER BY open_time_utc LIMIT ?",
+            (broker_server, symbol, timeframe, start.isoformat(), end.isoformat(), limit),
+        ).fetchall()
+    return [Candle(open_time_utc=datetime.fromisoformat(row["open_time_utc"]), open=row["open"],
+        high=row["high"], low=row["low"], close=row["close"], tick_volume=row["tick_volume"], completed=True) for row in rows]
+
+
 def write_settings(path: Path, values: dict[str, str]) -> None:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         for key, value in values.items():
             connection.execute(
                 "INSERT INTO local_settings(key, value, updated_at_utc) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
@@ -627,7 +691,7 @@ def record_evaluation(
 ) -> None:
     """Append one data-only M5 observation; the unique key makes existing rows immutable."""
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "INSERT INTO journal_evaluations("
             "evaluation_at_utc, symbol, timeframe, candle_open_utc, quote_source_timestamp_utc, quote_bid, quote_ask, "
@@ -645,7 +709,7 @@ def record_evaluation(
 
 def read_recent_evaluations(path: Path, limit: int = 3) -> list[dict[str, Any]]:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.row_factory = sqlite3.Row
         records = connection.execute(
             "SELECT id, evaluation_at_utc, symbol, timeframe, candle_open_utc, quote_source_timestamp_utc, "
@@ -675,7 +739,7 @@ def record_research_evidence(
 ) -> None:
     """Append one completed-candle research snapshot without mutating prior evidence."""
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "INSERT INTO research_evidence("
             "observed_at_utc, symbol, candle_open_utc, window_hours, chart_structure, calendar_state, "
@@ -692,7 +756,7 @@ def record_research_evidence(
 
 def count_research_evidence(path: Path, symbol: str | None = None) -> int:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         if symbol:
             row = connection.execute("SELECT COUNT(*) FROM research_evidence WHERE symbol = ?", (symbol,)).fetchone()
         else:
@@ -702,7 +766,7 @@ def count_research_evidence(path: Path, symbol: str | None = None) -> int:
 
 def write_calendar_cache(path: Path, provider: str, fetched_at_utc: datetime, payload: dict[str, Any]) -> None:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "INSERT INTO calendar_cache(provider, fetched_at_utc, payload_json) VALUES (?, ?, ?) "
             "ON CONFLICT(provider) DO UPDATE SET fetched_at_utc=excluded.fetched_at_utc, payload_json=excluded.payload_json",
@@ -713,14 +777,22 @@ def write_calendar_cache(path: Path, provider: str, fetched_at_utc: datetime, pa
 
 def read_calendar_cache(path: Path, provider: str) -> tuple[datetime, dict[str, Any]] | None:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         row = connection.execute(
             "SELECT fetched_at_utc, payload_json FROM calendar_cache WHERE provider = ?",
             (provider,),
         ).fetchone()
     if not row:
         return None
-    return datetime.fromisoformat(row[0]), json.loads(row[1])
+    try:
+        fetched_at, payload = datetime.fromisoformat(row[0]), json.loads(row[1])
+    except (TypeError, ValueError):
+        return None
+    # Cache corruption is not source evidence. A normal bounded refresh can
+    # replace it; required calendar consumers still need verified fresh data.
+    if fetched_at.tzinfo is None or not isinstance(payload, dict):
+        return None
+    return fetched_at, payload
 
 
 def record_backtest_run(
@@ -739,7 +811,7 @@ def record_backtest_run(
 ) -> None:
     """Persist an immutable summary of a completed research run."""
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "INSERT INTO backtest_runs("
             "run_id, created_at_utc, symbol, timeframe, dataset_start_utc, dataset_end_utc, completed_candles, "
@@ -757,7 +829,7 @@ def record_backtest_run(
 
 def read_recent_backtest_runs(path: Path, limit: int = 10) -> list[dict[str, Any]]:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.row_factory = sqlite3.Row
         records = connection.execute(
             "SELECT run_id, created_at_utc, symbol, timeframe, completed_candles, data_status, reason_codes_json "
@@ -801,7 +873,7 @@ def store_completed_candles(
         )
         for candle in completed
     ]
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         before = connection.total_changes
         connection.executemany(
             "INSERT INTO market_candles("
@@ -831,7 +903,7 @@ def read_completed_candles(
     initialize_database(path)
     broker_filter = " AND broker_server = ?" if broker_server is not None else ""
     parameters: tuple[Any, ...] = (source, symbol, timeframe, *( [broker_server] if broker_server is not None else []), limit)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.row_factory = sqlite3.Row
         records = connection.execute(
             "SELECT open_time_utc, open, high, low, close, tick_volume, real_volume, spread_points, source, "
@@ -865,7 +937,7 @@ def count_completed_candles(
     initialize_database(path)
     broker_filter = " AND broker_server = ?" if broker_server is not None else ""
     parameters: tuple[Any, ...] = (source, symbol, timeframe, *( [broker_server] if broker_server is not None else []))
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         row = connection.execute(
             "SELECT COUNT(*) FROM market_candles WHERE source = ? AND symbol = ? AND timeframe = ?"
             f"{broker_filter}",
@@ -885,7 +957,7 @@ def read_completed_archive_coverage(
         return []
     initialize_database(path)
     normalized_broker_server = broker_server or ""
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
             "SELECT source, broker_server, symbol, timeframe, COUNT(*) AS completed_candles, "
@@ -926,12 +998,19 @@ def enqueue_research_job(
     payload: dict[str, Any],
 ) -> None:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "INSERT INTO research_jobs("
             "job_id, job_type, symbol, anchor_time_utc, state, created_at_utc, reason_codes_json, payload_json"
             ") VALUES (?, ?, ?, ?, 'QUEUED', ?, '[]', ?) "
-            "ON CONFLICT(job_type, symbol, anchor_time_utc) DO NOTHING",
+            # Retry only this exact current-source job, before any decision was
+            # persisted. Never recompute a partially committed decision or replay
+            # an old candle using current quotes. Three total claims, not a loop.
+            "ON CONFLICT(job_type, symbol, anchor_time_utc) DO UPDATE SET "
+            "state = 'QUEUED', started_at_utc = NULL, completed_at_utc = NULL "
+            "WHERE research_jobs.state = 'FAILED' AND research_jobs.attempt_count < 3 "
+            "AND research_jobs.payload_json = excluded.payload_json "
+            "AND NOT EXISTS (SELECT 1 FROM research_runs WHERE job_id = research_jobs.job_id)",
             (
                 job_id, job_type, symbol, anchor_time_utc.isoformat(), created_at_utc.isoformat(),
                 json.dumps(payload, sort_keys=True),
@@ -943,7 +1022,7 @@ def enqueue_research_job(
 def claim_next_research_job(path: Path) -> dict[str, Any] | None:
     """Claim exactly one durable job so interrupted jobs can be recovered safely."""
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("BEGIN IMMEDIATE")
         record = connection.execute(
@@ -972,7 +1051,7 @@ def claim_next_research_job(path: Path) -> dict[str, Any] | None:
 
 def complete_research_job(path: Path, *, job_id: str, reason_codes: list[str]) -> None:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "UPDATE research_jobs SET state = 'COMPLETED', completed_at_utc = strftime('%Y-%m-%dT%H:%M:%fZ','now'), "
             "reason_codes_json = ? WHERE job_id = ?",
@@ -983,11 +1062,16 @@ def complete_research_job(path: Path, *, job_id: str, reason_codes: list[str]) -
 
 def fail_research_job(path: Path, *, job_id: str, reason_codes: list[str]) -> None:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "UPDATE research_jobs SET state = 'FAILED', completed_at_utc = strftime('%Y-%m-%dT%H:%M:%fZ','now'), "
             "reason_codes_json = ? WHERE job_id = ?",
             (json.dumps(reason_codes), job_id),
+        )
+        connection.execute(
+            "INSERT INTO research_job_failures(job_id, symbol, anchor_time_utc, completed_at_utc, reason_codes_json) "
+            "SELECT job_id, symbol, anchor_time_utc, completed_at_utc, reason_codes_json FROM research_jobs WHERE job_id = ?",
+            (job_id,),
         )
         connection.commit()
 
@@ -995,7 +1079,7 @@ def fail_research_job(path: Path, *, job_id: str, reason_codes: list[str]) -> No
 def invalidate_research_job(path: Path, *, job_id: str, reason_codes: list[str]) -> None:
     """Retain a claimed job as evidence when its original as-of inputs cannot be recovered."""
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "UPDATE research_jobs SET state = 'INVALIDATED', completed_at_utc = strftime('%Y-%m-%dT%H:%M:%fZ','now'), "
             "reason_codes_json = ? WHERE job_id = ? AND state = 'RUNNING'",
@@ -1006,7 +1090,15 @@ def invalidate_research_job(path: Path, *, job_id: str, reason_codes: list[str])
 
 def recover_interrupted_research_jobs(path: Path) -> int:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
+        # Older releases could commit a run before the job was complete.
+        # Retain it for audit; never recompute it using a later live quote.
+        connection.execute(
+            "UPDATE research_jobs SET state = 'INVALIDATED', completed_at_utc = strftime('%Y-%m-%dT%H:%M:%fZ','now'), "
+            "reason_codes_json = ? WHERE state = 'RUNNING' "
+            "AND EXISTS (SELECT 1 FROM research_runs r WHERE r.job_id = research_jobs.job_id)",
+            (json.dumps(["LEGACY_PARTIAL_REVIEW_REQUIRES_AUDIT", "HISTORICAL_REPLAY_NOT_AVAILABLE"]),),
+        )
         changed = connection.execute(
             "UPDATE research_jobs SET state = 'QUEUED', started_at_utc = NULL "
             "WHERE state = 'RUNNING'"
@@ -1031,7 +1123,7 @@ def record_research_run(
     reason_codes: list[str],
 ) -> None:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "INSERT INTO research_runs("
             "run_id, job_id, observed_at_utc, symbol, anchor_time_utc, trigger, data_status, feature_set_version, "
@@ -1059,7 +1151,7 @@ def record_outcome_label(
     delta = outcome_close - anchor_close
     direction = "UP" if delta > 0 else "DOWN" if delta < 0 else "FLAT"
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "INSERT INTO research_labels("
             "run_id, label_version, horizon_bars, anchor_close, outcome_close, outcome_price_delta, direction, labelled_at_utc"
@@ -1083,7 +1175,7 @@ def read_unlabelled_research_runs(
 ) -> list[dict[str, Any]]:
     """Return durable completed-candle research runs that can still be outcome-labelled."""
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.row_factory = sqlite3.Row
         records = connection.execute(
             "SELECT run_id, anchor_time_utc FROM research_runs AS run "
@@ -1113,7 +1205,7 @@ def record_calendar_snapshot(
 ) -> None:
     """Persist the exact public-calendar response used by a research run."""
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "INSERT INTO calendar_snapshots("
             "snapshot_id, observed_at_utc, source, source_url, source_timestamp_utc, data_status, "
@@ -1147,7 +1239,7 @@ def record_model_version(
     reason_codes: list[str],
 ) -> None:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "INSERT INTO model_versions("
             "model_version_id, created_at_utc, model_kind, model_version, state, symbol, timeframe, "
@@ -1167,7 +1259,7 @@ def record_model_version(
 
 def read_operations_status(path: Path) -> dict[str, Any]:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         controls = dict(connection.execute("SELECT key, value FROM research_operations_controls").fetchall())
         latest_audit = connection.execute(
             "SELECT occurred_at_utc FROM research_operations_audit ORDER BY id DESC LIMIT 1"
@@ -1197,7 +1289,7 @@ def read_operations_status(path: Path) -> dict[str, Any]:
 def write_operation_control(path: Path, *, key: str, value: str, actor: str, action: str) -> None:
     initialize_database(path)
     now = datetime.now(UTC)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.execute(
             "INSERT INTO research_operations_controls(key, value, updated_at_utc) VALUES (?, ?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at_utc=excluded.updated_at_utc",
@@ -1215,7 +1307,7 @@ def record_broker_session_state(path: Path, *, symbol: str | None, state: str, o
     if not symbol:
         return False
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         previous = connection.execute(
             "SELECT current_state FROM broker_session_transitions WHERE symbol = ? "
             "ORDER BY id DESC LIMIT 1",
@@ -1266,7 +1358,7 @@ def record_frozen_research_decision(
 ) -> bool:
     """Freeze a decision-time input snapshot. Conflicts preserve the first record."""
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         changed = connection.execute(
             "INSERT INTO frozen_research_decisions("
             "decision_id, observed_at_utc, symbol, anchor_time_utc, decision, feature_set_version, input_fingerprint, "
@@ -1301,7 +1393,7 @@ def record_strategy_journal_events(
 
     initialize_database(path)
     inserted = 0
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         for module in modules:
             inserted += connection.execute(
                 "INSERT INTO strategy_journal_events("
@@ -1323,7 +1415,7 @@ def record_strategy_journal_events(
 
 def read_recent_strategy_journal_events(path: Path, *, symbol: str | None, limit: int = 40) -> list[dict[str, Any]]:
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.row_factory = sqlite3.Row
         clause = "WHERE symbol = ?" if symbol else ""
         rows = connection.execute(
@@ -1352,7 +1444,7 @@ def read_recent_model_versions(path: Path, *, symbol: str | None, limit: int = 2
     if symbol:
         where += " AND symbol = ?"
         parameters = (symbol,)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
             "SELECT model_version_id, created_at_utc, model_kind, model_version, state, symbol, timeframe, "
@@ -1391,7 +1483,7 @@ def label_mature_frozen_decisions(
     """Attach fixed-horizon outcome labels only after future completed bars exist."""
     initialize_database(path)
     candle_by_time = {candle.open_time_utc: (index, candle) for index, candle in enumerate(candles)}
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.row_factory = sqlite3.Row
         pending = connection.execute(
             "SELECT decision_id, anchor_time_utc, decision FROM frozen_research_decisions AS decision "
@@ -1440,48 +1532,54 @@ def read_validation_summary(path: Path, *, symbol: str | None) -> dict[str, Any]
         clauses.append("symbol = ?")
         params.append(symbol)
     where = " WHERE " + " AND ".join(clauses)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.row_factory = sqlite3.Row
         total = connection.execute(
             "SELECT COUNT(*) FROM frozen_research_decisions" + (" WHERE symbol = ?" if symbol else ""),
             (symbol,) if symbol else (),
         ).fetchone()[0]
-        candidates = connection.execute("SELECT COUNT(*) FROM frozen_research_decisions" + where, params).fetchone()[0]
+        directional_observations = connection.execute("SELECT COUNT(*) FROM frozen_research_decisions" + where, params).fetchone()[0]
+        candidates = connection.execute("SELECT COUNT(*) FROM frozen_research_decisions" + where + " AND paper_status = 'RECORDED'", params).fetchone()[0]
         labelled = connection.execute(
-            "SELECT decision.decision, decision.session_regime, label.directional_match, label.outcome_price_delta "
+            "SELECT decision.decision, decision.paper_status, decision.session_regime, label.directional_match, label.outcome_price_delta "
             "FROM frozen_research_decisions AS decision JOIN paper_decision_labels AS label "
             "ON label.decision_id = decision.decision_id AND label.label_version = ?"
             + where + " ORDER BY decision.anchor_time_utc ASC",
             (PAPER_OUTCOME_LABEL_VERSION, *params),
         ).fetchall()
-    matches = sum(int(row["directional_match"] or 0) for row in labelled)
-    count = len(labelled)
-    accuracy = round(matches / count * 100, 2) if count >= 30 else None
+    recorded_labelled = [row for row in labelled if row["paper_status"] == "RECORDED"]
+    matches = sum(int(row["directional_match"] or 0) for row in recorded_labelled)
+    count = len(recorded_labelled)
+    # Legacy paper decisions do not record broker identity and may overlap or
+    # combine policy versions. Their raw direction counts are descriptive,
+    # not an independent, cost-adjusted accuracy or walk-forward evaluation.
+    accuracy = None
     regimes: dict[str, int] = {}
-    for row in labelled:
+    for row in recorded_labelled:
         regimes[row["session_regime"]] = regimes.get(row["session_regime"], 0) + 1
-    split_one = int(count * 0.60)
-    split_two = int(count * 0.80)
     walk_forward = {
-        "training_labels": split_one,
-        "validation_labels": split_two - split_one,
-        "held_out_labels": count - split_two,
-        "held_out_directional_matches": sum(int(row["directional_match"] or 0) for row in labelled[split_two:]),
+        "training_labels": None,
+        "validation_labels": None,
+        "held_out_labels": None,
+        "held_out_directional_matches": None,
     }
     return {
         "symbol": symbol,
         "total_frozen_decisions": int(total),
         "paper_candidates": int(candidates),
         "labelled_candidates": count,
+        "directional_observations": int(directional_observations),
+        "labelled_directional_observations": len(labelled),
         "directional_matches": matches,
         "accuracy_percent": accuracy,
-        "calibration_state": "REVIEW_REQUIRED" if count >= 30 else "INSUFFICIENT_LABELS",
+        "calibration_state": "UNSCOPED_EVIDENCE" if count >= 30 else "INSUFFICIENT_LABELS",
         "walk_forward": walk_forward,
         "regime_counts": regimes,
         "maximum_drawdown_points": None,
         "cost_status": "COSTS_INCOMPLETE",
         "proof_audit": read_signal_proof_audit(path, symbol=symbol),
         "reason_codes": [
+            "UNSCOPED_OVERLAPPING_LABELS_NOT_VALIDATION",
             "CHRONOLOGICAL_LABELS_ONLY", "HELD_OUT_NOT_USED_FOR_PROMOTION",
             "COMMISSION_AND_SLIPPAGE_UNAVAILABLE", "MANUAL_PROMOTION_REQUIRED", "NO_ORDER_EXECUTION",
         ],
@@ -1499,9 +1597,10 @@ def read_signal_proof_audit(path: Path, *, symbol: str | None, limit: int = 500)
             "reason_codes": [*base_reasons, "SYMBOL_NOT_CONFIGURED"],
         }
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         rows = connection.execute(
-            "SELECT anchor_time_utc, response_json FROM research_runs WHERE symbol = ? "
+            "SELECT anchor_time_utc, json_extract(response_json, '$.live_research_watch.signal_proof') "
+            "FROM research_runs WHERE symbol = ? "
             "ORDER BY anchor_time_utc DESC, run_id DESC LIMIT ?",
             (symbol, limit),
         ).fetchall()
@@ -1513,9 +1612,8 @@ def read_signal_proof_audit(path: Path, *, symbol: str | None, limit: int = 500)
     failed: dict[str, int] = {}
     evaluated = eligible = 0
     latest_anchor: str | None = None
-    for anchor, raw_response in rows:
-        watch = json.loads(raw_response).get("live_research_watch") or {}
-        proof = watch.get("signal_proof") or {}
+    for anchor, raw_proof in rows:
+        proof = json.loads(raw_proof) if raw_proof else {}
         checks = proof.get("checks")
         if not isinstance(checks, list) or not checks:
             continue
@@ -1563,7 +1661,7 @@ def read_research_coverage(path: Path, *, symbol: str | None, broker_server: str
     if not symbol or not broker_server:
         return empty
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         latest_archive = connection.execute(
             "SELECT MAX(open_time_utc) FROM market_candles "
             "WHERE source = 'MT5' AND broker_server = ? AND symbol = ? AND timeframe = 'M5'",
@@ -1600,7 +1698,7 @@ def read_research_coverage(path: Path, *, symbol: str | None, broker_server: str
 def read_pipeline_summary(path: Path, *, symbol: str | None) -> dict[str, Any]:
     """Expose persisted worker health without treating stale research as live market data."""
     initialize_database(path)
-    with sqlite3.connect(path) as connection:
+    with transaction(path) as connection:
         connection.row_factory = sqlite3.Row
         job_rows = connection.execute(
             "SELECT state, COUNT(*) AS count FROM research_jobs GROUP BY state"
@@ -1617,8 +1715,21 @@ def read_pipeline_summary(path: Path, *, symbol: str | None) -> dict[str, Any]:
             f"FROM model_versions {where} ORDER BY created_at_utc DESC LIMIT 1",
             conditions,
         ).fetchone()
+        latest_failure = connection.execute(
+            "SELECT anchor_time_utc, completed_at_utc, reason_codes_json FROM research_job_failures "
+            + ("WHERE symbol = ? " if symbol else "") + "ORDER BY id DESC LIMIT 1", conditions,
+        ).fetchone()
+        if latest_failure is None:
+            latest_failure = connection.execute(
+                "SELECT anchor_time_utc, completed_at_utc, reason_codes_json FROM research_jobs "
+                "WHERE state = 'FAILED' " + ("AND symbol = ? " if symbol else "")
+                + "ORDER BY completed_at_utc DESC LIMIT 1", conditions,
+            ).fetchone()
     return {
         "jobs": {record["state"]: int(record["count"]) for record in job_rows},
+        "latest_failed_job": ({"anchor_time_utc": latest_failure["anchor_time_utc"],
+                               "completed_at_utc": latest_failure["completed_at_utc"],
+                               "reason_codes": json.loads(latest_failure["reason_codes_json"])} if latest_failure else None),
         "latest_run": (
             {
                 "observed_at_utc": latest_run["observed_at_utc"],

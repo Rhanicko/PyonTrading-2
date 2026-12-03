@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 
@@ -24,6 +25,20 @@ def fetch(base, path, method="GET", body=None, timeout=20):
         return {"path": path, "status": error.code, "milliseconds": round((time.perf_counter()-started)*1000, 2)}
     except Exception as error:
         return {"path": path, "status": "ERROR", "error": str(error), "milliseconds": round((time.perf_counter()-started)*1000, 2)}
+
+
+def validate_archive(base, wait_seconds=900):
+    result = fetch(base, "/api/backtests/validate", "POST", timeout=15)
+    deadline = time.monotonic() + wait_seconds
+    while result.get("payload", {}).get("job_state") == "RUNNING":
+        job_id = result["payload"].get("job_id")
+        if not job_id:
+            return {**result, "status": "ERROR", "error": "ARCHIVE_JOB_RESPONSE_INVALID"}
+        if time.monotonic() >= deadline:
+            return {**result, "status": "ERROR", "error": "ARCHIVE_JOB_AUDIT_TIMEOUT"}
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+        result = fetch(base, "/api/backtests/validate/" + quote(job_id, safe=""))
+    return result
 
 
 def check_candles(result, timeframe):
@@ -73,13 +88,13 @@ def main():
         result = fetch(args.base, f"/api/candles?tf={frame}&limit=300")
         check_candles(result, frame)
         report["requests"].append(result)
-    report["protected_routes"] = [fetch(args.base, "/api/research/pipeline/control", "POST", {"enabled": False}), fetch(args.base, "/api/hfm/account/financials")]
+    report["protected_routes"] = [fetch(args.base, "/api/research/pipeline/control", "POST", {"enabled": False})]
     report["manual_review"] = fetch(args.base, "/api/research/analyze", "POST")
     report["socket"] = asyncio.run(socket_probe(args.base))
     with ThreadPoolExecutor(max_workers=4) as pool:
         report["concurrent_health"] = list(pool.map(lambda _: fetch(args.base, "/api/health"), range(12)))
     if args.validate_archive:
-        report["historical_validation"] = fetch(args.base, "/api/backtests/validate", "POST", timeout=240)
+        report["historical_validation"] = validate_archive(args.base)
         report["historical_backtest"] = fetch(args.base, "/api/backtests/run", "POST", timeout=120)
     deadline = time.monotonic() + max(0, args.seconds)
     while True:

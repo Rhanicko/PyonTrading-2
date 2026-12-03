@@ -1,7 +1,9 @@
 import { pht } from "../services/format";
-import { isResearchFresh, isWatchCurrent } from "../services/liveFreshness";
+import { failureExplanation } from "../services/researchExplanations";
+import { isResearchFresh, isWatchCurrent, researchReadiness } from "../services/liveFreshness";
 import { confirmationStageLabels, TopDownPanel } from "./TopDownPanel";
-import type { LiveResearchWatch, Quote } from "../types/api";
+import { HorizonResearchPanel } from "./HorizonResearchPanel";
+import type { LiveResearchWatch, Quote, ResearchBot } from "../types/api";
 
 interface Props {
   watch: LiveResearchWatch | null;
@@ -9,6 +11,7 @@ interface Props {
   quoteFresh: boolean;
   nowMs: number;
   moduleError?: string;
+  calendarReport?: ResearchBot;
   coordination: {
     totalBots: number;
     liveBots: number;
@@ -21,6 +24,8 @@ interface Props {
   };
   onSaveReview: () => void;
   savingReview: boolean;
+  reviewError?: string | null;
+  onOpenNetwork?: () => void;
 }
 
 function lifecycleLabel(watch: LiveResearchWatch | null, hasLevels: boolean) {
@@ -58,20 +63,20 @@ function horizonDetail(watch: LiveResearchWatch | null) {
   }
 }
 
-export function LiveResearchWatch({ watch, quote, quoteFresh, nowMs, moduleError, coordination, onSaveReview, savingReview }: Props) {
+export function LiveResearchWatch({ watch, quote, quoteFresh, nowMs, moduleError, coordination, onSaveReview, savingReview, reviewError, onOpenNetwork, calendarReport }: Props) {
   const active = watch?.lifecycle === "ACTIVE_RESEARCH_WATCH";
   const researchFresh = isResearchFresh(watch?.observed_at_utc, nowMs) && (!watch?.top_down || isResearchFresh(watch.top_down.observed_at_utc, nowMs));
   const current = quoteFresh && researchFresh && !moduleError;
   const sourceIssue = active && (!current || !isWatchCurrent(watch.expires_at_utc, nowMs));
   const score = watch ? `${watch.evidence_score}/100` : "—";
   const sourceSummary = coordination.totalBots
-    ? `${coordination.liveBots}/${coordination.totalBots} live`
+    ? `${coordination.liveBots}/${coordination.totalBots} source-current`
     : "Checking sources";
   const sourceDetail = [
-    coordination.blockedBots ? `${coordination.blockedBots} blocked` : null,
+    coordination.blockedBots ? `${coordination.blockedBots} veto/capability limits` : null,
     coordination.notConfiguredBots ? `${coordination.notConfiguredBots} not configured` : null,
     coordination.degradedBots ? `${coordination.degradedBots} source issue` : null,
-  ].filter(Boolean).join(" · ") || "All sources ready";
+  ].filter(Boolean).join(" · ") || (coordination.totalBots ? "All sources ready" : "No source verdict yet");
   const agreementSummary = coordination.agreementCount === null || coordination.requiredAgreementCount === null
     ? "Awaiting rules"
     : `${coordination.agreementCount}/${coordination.requiredAgreementCount} aligned`;
@@ -94,6 +99,7 @@ export function LiveResearchWatch({ watch, quote, quoteFresh, nowMs, moduleError
     && Math.abs(currentSide - candidate.entry) <= m5Atr;
   const levels = !sourceIssue && !moduleError && quoteFresh && quote?.data_status === "LIVE" && quote.tick_age_seconds != null
     && quote.tick_age_seconds <= 5 && quoteStillNear ? candidate : null;
+  const readiness = researchReadiness(proof, current && !sourceIssue, !!levels);
   const blockedGate = watch?.gates.find((gate) => gate.state === "BLOCK");
   const pendingStages = watch?.top_down?.stages.filter((stage) => stage.required && stage.state !== "CONFIRMED") ?? [];
   const levelsUnavailableReason = sourceIssue
@@ -123,25 +129,28 @@ export function LiveResearchWatch({ watch, quote, quoteFresh, nowMs, moduleError
       : "No directional watch. Review the blocking conditions below.";
 
   const quality = watch?.data_quality;
+  const sameCalendar = calendarReport?.decision_id && calendarReport.decision_id === watch?.decision_id ? calendarReport : null;
   const qualityIssue = failedProofChecks[0]?.code === "DATA_QUALITY_CLEAR" && quality && (quality.status !== "CLEAR" || quality.candle_gap_count > 0 || quality.spread_state !== "NORMAL");
   const firstBlockerDetail = qualityIssue
     ? `Data quality is ${quality.status}.${quality.candle_gap_count > 0 ? ` Detected ${quality.candle_gap_count} ${quality.candle_gap_count === 1 ? "gap" : "gaps"} in completed M5 candles.` : ""}${quality.spread_state !== "NORMAL" ? ` Spread state: ${quality.spread_state.replaceAll("_", " ")}.` : ""}`
-    : failedProofChecks[0]?.detail;
+    : failedProofChecks[0] ? `${failureExplanation(failedProofChecks[0].code, watch)}${failedProofChecks[0].code === "CALENDAR_RISK_CHECKED" && sameCalendar ? ` ${sameCalendar.summary}` : ""}` : undefined;
   const firstBlockerSummary = qualityIssue
     ? `Data quality ${quality.status}${quality.candle_gap_count ? ` · ${quality.candle_gap_count} M5 ${quality.candle_gap_count === 1 ? "gap" : "gaps"}` : ""}${quality.spread_state !== "NORMAL" ? ` · spread ${quality.spread_state.replaceAll("_", " ")}` : ""}`
     : firstBlockerDetail;
   const blockerLabel = !current ? "Last review blocker" : qualityIssue ? "Data integrity check" : "Unmet requirement";
 
-  return <section className={`live-research-watch ${sourceIssue ? "unavailable" : tone(watch, !!levels)}`} aria-label="Automatic live research watch">
+  return <section className={`live-research-watch ${sourceIssue ? "unavailable" : tone(watch, !!levels)}`} data-readiness={readiness.state} aria-label="Automatic live research watch">
+    <div className="watch-content">
     <div className="live-watch-heading">
       <div>
-        <span className="eyebrow">MARKET SETUP · XAUUSD</span>
+        <span className="eyebrow">SETUP MONITOR · {watch?.symbol ?? "XAUUSD"}</span>
         <h2 aria-live="polite">{sourceIssue ? "SOURCE STALE" : lifecycleLabel(watch, !!levels)}</h2>
       </div>
       <span className="live-watch-pulse">{current ? "LIVE RESEARCH" : "VERIFY SOURCE"}</span>
     </div>
     {moduleError && <p className="module-error" role="status">Research refresh issue: {moduleError}. Showing the last verified research state when available.</p>}
-    {(!watch || sourceIssue || levels || watch.lifecycle === "UNAVAILABLE") && <p className="live-watch-summary">{watch ? summary : "Checking the current broker quote, completed-candle evidence, and USD-event risk."}</p>}
+    <div className={`setup-readiness ${readiness.state}`} role="status" aria-label="Research eligibility"><span />{readiness.label}</div>
+    {(!watch || sourceIssue || watch.lifecycle === "UNAVAILABLE") && <p className="live-watch-summary">{watch ? summary : "Checking broker data and completed-candle evidence."}</p>}
 
     <section className={`watch-levels ${levels ? "available" : "empty"}`} aria-label="Research reference levels">
       {levels ? <>
@@ -152,7 +161,7 @@ export function LiveResearchWatch({ watch, quote, quoteFresh, nowMs, moduleError
           <div><span>TP1</span><strong>{formatLevel(levels.take_profit_1)}</strong></div>
           <div><span>TP2</span><strong>{formatLevel(levels.take_profit_2)}</strong></div>
         </div>
-        <p>Fresh MT5 quote + completed M5 ATR. Recheck at {reviewTime} PHT; these are unvalidated references, not predicted fills or an order.</p>
+        <p title="Source: fresh MT5 quote and completed M5 ATR. Review time is shown below; levels are not predicted fills.">Unvalidated references · no order execution.</p>
       </> : <>
         <strong>No entry / stop / targets</strong>
         {(active || sourceIssue || !firstBlockerDetail) && <p>{levelsUnavailableReason}</p>}
@@ -165,6 +174,7 @@ export function LiveResearchWatch({ watch, quote, quoteFresh, nowMs, moduleError
       <article>
         <span>Research horizon</span>
         <strong>{horizonLabel(watch)}</strong>
+        <small>Expected duration: not established</small>
       </article>
       <article>
         <span>Next review · PHT</span>
@@ -181,26 +191,30 @@ export function LiveResearchWatch({ watch, quote, quoteFresh, nowMs, moduleError
       </article>
     </div>
 
+    </div>
     <details className="watch-review" aria-label="Detailed research review">
       <summary><span>Review evidence</span><strong>{proof ? `${passedProofChecks}/${proof.checks.length} checks` : "Checking"}</strong></summary>
+      <HorizonResearchPanel evidence={watch?.top_down?.timeframes ?? []} observedAt={watch?.top_down?.observed_at_utc} current={current && !sourceIssue} />
       {proof && <section className={`watch-publication-proof ${proof.publication_state.toLowerCase()}`} aria-label="Signal publication proof">
         <div><strong>{sourceIssue ? "Source changed since review" : proof.publication_state === "ELIGIBLE" ? "Signal publication qualified" : "Signal publication withheld"}</strong><span>{passedProofChecks}/{proof.checks.length} checks passed · performance unvalidated</span></div>
         {failedProofChecks.length > 0 && <><p className="proof-first-blocker">First blocker: {failedProofChecks[0].code}</p><p>{firstBlockerDetail}</p></>}
-        {failedProofChecks.length > 1 && <details><summary>{failedProofChecks.length - 1} other blocking checks</summary><ul>{failedProofChecks.slice(1).map((check) => <li key={check.code}><code>{check.code}</code> · {check.detail}</li>)}</ul></details>}
+        {failedProofChecks.length > 1 && <details><summary>{failedProofChecks.length - 1} other blocking checks</summary><ul>{failedProofChecks.slice(1).map((check) => <li key={check.code}><code>{check.code}</code> · {failureExplanation(check.code, watch)}</li>)}</ul></details>}
         {proof.checks.every((check) => check.passed) && <small>Qualified research evidence is not a win probability or an order instruction.</small>}
       </section>}
       <TopDownPanel validation={watch?.top_down} current={current} />
       <div className="watch-bot-line">{current ? "Bots" : "Last bot snapshot"}: {sourceSummary} · {agreementSummary} <span>Evidence {score} coverage, not probability · {sourceDetail} · {decisionSummary}</span><span>{horizonDetail(watch)}</span><span>Quote {quote?.data_status?.replaceAll("_", " ") ?? "pending"} · Spread {quoteFresh ? watch?.data_quality?.spread_state ?? "pending" : "not current"}</span></div>
       <section className="live-watch-conditions" aria-label="Research conditions">
-        <header><span>What changes this</span><strong>{clearConditions}/{totalConditions} clear</strong></header>
+        <header><span>What changes this</span><strong>{totalConditions ? `${clearConditions}/${totalConditions} clear` : "Checking"}</strong></header>
         <ul>
           {conditions.slice(0, 3).map((condition) => <li key={condition}>{condition}</li>)}
         </ul>
       </section>
     </details>
+    {onOpenNetwork && !levels && <small className="watch-boundary">Research only · no order execution</small>}
 
+    {reviewError && <p className="module-error" role="alert">Review not saved: {reviewError}</p>}
     <div className="live-watch-actions">
-      <small>Research only · no order execution</small>
+      {onOpenNetwork ? <button type="button" className="research-link" onClick={onOpenNetwork} aria-label={`View research network ${coordination.totalBots} bot reports`}>Research network <span>{coordination.totalBots}</span></button> : <small>Research only · no order execution</small>}
       <button type="button" className="review-snapshot-button" onClick={onSaveReview} disabled={savingReview}>{savingReview ? "Saving…" : "Save review snapshot"}</button>
     </div>
   </section>;

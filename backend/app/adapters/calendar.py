@@ -34,13 +34,13 @@ class ForexFactoryCalendarAdapter:
         self.database_path = database_path
         self._lock = Lock()
 
-    def upcoming_usd_events(self, limit: int = 5, today_only: bool = False) -> EventsResponse:
+    def upcoming_usd_events(self, limit: int = 5, today_only: bool = False, include_recent: bool = False) -> EventsResponse:
         now = datetime.now(UTC)
         with self._lock:
             if self._cached and self._cached_at and (now - self._cached_at).total_seconds() < self.ttl_seconds:
-                return self._filtered_response(self._cached, now, limit, today_only)
+                return self._filtered_response(self._cached, now, limit, today_only, include_recent)
             if self._failure and self._retry_after and now < self._retry_after:
-                return self._filtered_response(self._failure, now, limit, today_only)
+                return self._filtered_response(self._failure, now, limit, today_only, include_recent)
             try:
                 events = self._fetch_events()
             except (HTTPError, URLError, TimeoutError, ValueError, json.JSONDecodeError) as error:
@@ -54,7 +54,7 @@ class ForexFactoryCalendarAdapter:
                     })
                     self._failure = delayed
                     self._retry_after = now + timedelta(minutes=5)
-                    return self._filtered_response(delayed, now, limit, today_only)
+                    return self._filtered_response(delayed, now, limit, today_only, include_recent)
                 failure = EventsResponse(
                     observed_at_utc=now,
                     data_status=DataStatus.SOURCE_ERROR,
@@ -64,6 +64,7 @@ class ForexFactoryCalendarAdapter:
                 self._failure = failure
                 self._retry_after = now + timedelta(minutes=5)
                 return failure
+            now = datetime.now(UTC)  # Retrieval completion, never a pre-request knowledge time.
             result = EventsResponse(
                 observed_at_utc=now,
                 source_timestamp_utc=now,
@@ -76,14 +77,17 @@ class ForexFactoryCalendarAdapter:
             self._failure = None
             self._retry_after = None
             self._write_persisted_cache(result)
-            return self._filtered_response(result, now, limit, today_only)
+            return self._filtered_response(result, now, limit, today_only, include_recent)
 
     @staticmethod
-    def _filtered_response(source: EventsResponse, now: datetime, limit: int, today_only: bool) -> EventsResponse:
+    def _filtered_response(source: EventsResponse, now: datetime, limit: int, today_only: bool, include_recent: bool = False) -> EventsResponse:
         risk_events = [event for event in source.events if
                        (event.impact == "High" and -timedelta(minutes=30) <= event.event_time_utc - now <= timedelta(hours=2))
                        or (event.impact == "Medium" and -timedelta(minutes=15) <= event.event_time_utc - now <= timedelta(hours=1))]
-        events = [event for event in source.events if event.event_time_utc >= now]
+        if include_recent:
+            events = [event for event in source.events if -timedelta(hours=6) <= event.event_time_utc - now <= timedelta(hours=24)]
+        else:
+            events = [event for event in source.events if event.event_time_utc >= now]
         if today_only:
             philippines_today = now.astimezone(MANILA_TIME).date()
             events = [event for event in events if event.event_time_manila.date() == philippines_today]
@@ -140,6 +144,8 @@ class ForexFactoryCalendarAdapter:
             response.source_timestamp_utc,
             {"events": [event.model_dump(mode="json") for event in response.events]},
         )
+        from app.storage.news_consensus import record_consensus
+        record_consensus(self.database_path, events=response.events, observed_at=response.source_timestamp_utc)
 
     def _read_persisted_cache(self) -> EventsResponse | None:
         if not self.database_path:

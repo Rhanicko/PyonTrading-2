@@ -1,0 +1,94 @@
+/* Signal journal: scan prices first, open evidence on demand. */
+.signal-history-card .signal-history-heading { gap: 16px; margin-bottom: 10px; }
+.signal-history-card .signal-history-heading h2 { margin: 0; font-size: 23px; }
+.signal-history-card .signal-history-heading p { margin: 5px 0 0; color: var(--muted); font-size: 13px; }
+.signal-history-card .signal-history-boundary { margin: 0; max-width: none; color: var(--muted); font-size: 13px; }
+.signal-audit-summary { margin-block: 18px 12px; border-block: 1px solid var(--line); }
+.signal-audit-summary dl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0; }
+.signal-audit-summary dl > div { padding: 14px 18px; border-right: 1px solid var(--line); }
+.signal-audit-summary dl > div:first-child { padding-left: 0; }
+.signal-audit-summary dl > div:last-child { border-right: 0; }
+.signal-audit-summary dt { color: var(--muted); font-size: 12px; line-height: 1.4; }
+.signal-audit-summary dd { margin: 5px 0 0; color: var(--ink); font: 600 25px "DM Mono", monospace; }
+.signal-history-tools, .signal-history-pages { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-block: 14px; color: var(--muted); font-size: 13px; }
+.signal-history-tools label { display: flex; align-items: center; gap: 9px; }
+.signal-history-tools select, .signal-history-pages button { min-height: 40px; max-width: 100%; padding: 8px 12px; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+.signal-history-pages:empty { display: none; }
+.signal-history-pages button { cursor: pointer; }
+.signal-history-pages button:disabled { opacity: .6; cursor: wait; }
+.signal-history-card .signal-history-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin: 0; padding: 0; list-style: none; }
+.signal-history-card .signal-history-list > .signal-record { min-width: 0; padding: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.signal-history-card .signal-record-main { display: grid; grid-template-columns: minmax(170px, .8fr) minmax(340px, 2fr) minmax(205px, .9fr); align-items: center; gap: 24px; padding: 16px 18px 12px; }
+.signal-history-card .signal-record-head { display: block; min-width: 0; }
+.signal-history-card .signal-record-head > div { gap: 6px; }
+.signal-history-card .signal-record-head .history-decision { font-size: 16px; letter-spacing: 0; }
+.signal-history-card .signal-record-head time { color: var(--ink); font-size: 13px; line-height: 1.5; }
+.signal-history-card .signal-record-head time span { margin: 0; color: var(--muted); font-size: 12px; }
+.signal-history-card .signal-record-levels { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; margin: 0; }
+.signal-history-card .signal-record-levels > div { padding: 3px 14px; border: 0; border-left: 1px solid var(--line); border-radius: 0; background: none; }
+.signal-history-card .signal-record-levels dt { color: var(--muted); font-size: 12px; }
+.signal-history-card .signal-record-levels dd { margin-top: 6px; white-space: nowrap; font-size: clamp(14px, 1.1vw, 18px); font-weight: 600; font-variant-numeric: tabular-nums; }
+.signal-record-result { display: grid; justify-items: start; align-content: center; gap: 7px; min-width: 0; }
+.signal-record-result .signal-outcome-tag { display: inline-block; padding: 5px 9px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); font-size: 13px; font-weight: 600; line-height: 1.4; }
+.signal-record-result .outcome-tp1_touched, .signal-record-result .outcome-tp2_touched { color: var(--live); border-color: var(--live); }
+.signal-record-result .outcome-sl_touched { color: var(--danger); border-color: var(--danger); }
+.signal-record-result .outcome-data_gap, .signal-record-result .outcome-ambiguous, .signal-record-result .outcome-tp1_then_sl { color: var(--warning); border-color: var(--warning); }
+.signal-record-result .signal-review-label { margin: 0; color: var(--muted); font-size: 12px; }
+.signal-record-result .signal-lifetime-observation { color: var(--muted); font-size: 12px; line-height: 1.4; }
+.signal-history-card .signal-levels-missing { margin: 0; padding: 12px; color: var(--muted); font-size: 13px; }
+.signal-record-details { border-top: 1px solid var(--line); }
+.signal-record-details > summary { padding: 8px 18px; color: var(--muted); font-size: 12px; cursor: pointer; }
+.signal-record-details > summary:hover, .signal-record-details[open] > summary { color: var(--ink); background: var(--surface-raised, var(--surface)); }
+.signal-record-expanded { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; padding: 8px 18px 18px; }
+.signal-record-expanded > section { min-width: 0; }
+.lifetime-followup button { min-height: 36px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--ink); cursor: pointer; }
+.lifetime-followup button:focus-visible { outline: 2px solid var(--live); outline-offset: 2px; }
+.lifetime-followup button:disabled { opacity: .6; cursor: wait; }
+.lifetime-followup-results ul { list-style: none; padding: 0; margin: 10px 0; }
+.lifetime-followup-results li { display: grid; grid-template-columns: minmax(70px, 1fr) minmax(0, 2fr); gap: 3px 10px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+.lifetime-followup-results li small { grid-column: 2; }
+.signal-record-expanded h3 { margin: 0 0 12px; color: var(--ink); font-size: 14px; }
+.signal-history-card .signal-record-expanded p, .signal-history-card .signal-record-expanded small { color: var(--muted); font-size: 12px; line-height: 1.65; }
+.signal-history-list .signal-level-outcome { display: grid; gap: 8px; margin: 0; padding: 0; }
+.signal-level-outcome > div:first-child { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.signal-history-card .signal-level-outcome strong { font-size: 14px; }
+.signal-history-card .signal-level-outcome span { margin: 0; color: var(--muted); font-size: 12px; }
+.outcome-observations { display: grid; gap: 8px; margin: 12px 0; }
+.outcome-observations > div { display: grid; grid-template-columns: 105px minmax(0, 1fr); gap: 12px; }
+.outcome-observations dt, .outcome-observations dd { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.outcome-observations dd { color: var(--ink); }
+.signal-history-card .signal-proof-details { margin-top: 16px; }
+.signal-history-card .signal-proof-details ul { padding-left: 18px; }
+.signal-history-card .signal-proof-details li { padding: 3px 0; border: 0; background: none; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.signal-record-expanded .signal-followup { grid-column: 1 / -1; display: grid; gap: 5px; margin: 0; padding: 12px 14px; border-color: var(--line); background: none; }
+.signal-record-expanded .signal-followup strong { font-size: 13px; }
+.signal-record-expanded .signal-followup span { margin: 0; font-size: 12px; }
+.signal-history-guide { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; color: var(--muted); font-size: 13px; }
+.signal-history-guide > summary { cursor: pointer; color: var(--ink); }
+.signal-history-card .signal-history-guide p { max-width: 100ch; font-size: 12px; line-height: 1.65; }
+.signal-record-details > summary:focus-visible, .signal-history-guide > summary:focus-visible, .signal-history-tools select:focus-visible, .signal-history-pages button:focus-visible { outline: 2px solid var(--live); outline-offset: 3px; }
+@media (max-width: 1100px) {
+  .signal-history-card .signal-record-main { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+  .signal-record-result { grid-column: 2; grid-row: 1; justify-items: end; text-align: right; }
+  .signal-history-card .signal-record-levels, .signal-history-card .signal-levels-missing { grid-column: 1 / -1; grid-row: 2; }
+  .signal-history-card .signal-record-levels > div:first-child { padding-left: 0; border-left: 0; }
+}
+@media (max-width: 700px) {
+  .signal-history-card .signal-history-heading button { width: auto; min-height: 38px; font-size: 12px; }
+  .signal-audit-summary dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .signal-audit-summary dl > div { padding: 12px 10px; }
+  .signal-audit-summary dl > div:nth-child(odd) { padding-left: 0; }
+  .signal-audit-summary dl > div:nth-child(even) { border-right: 0; }
+  .signal-audit-summary dl > div:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
+  .signal-audit-summary dt { font-size: 11px; }
+  .signal-audit-summary dd { font-size: 22px; }
+  .signal-history-tools { align-items: flex-start; }
+  .signal-history-tools > span { font-size: 12px; }
+  .signal-history-card .signal-record-main { padding: 14px; gap: 14px 8px; }
+  .signal-history-card .signal-record-levels { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 0; }
+  .signal-history-card .signal-record-levels > div:nth-child(odd) { padding-left: 0; border-left: 0; }
+  .signal-history-card .signal-record-levels dd { font-size: 16px; }
+  .signal-record-result .signal-outcome-tag { font-size: 12px; }
+  .signal-record-expanded { grid-template-columns: minmax(0, 1fr); padding: 8px 14px 14px; gap: 18px; }
+  .signal-record-details > summary { padding-inline: 14px; }
+}

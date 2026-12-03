@@ -14,6 +14,15 @@ class FakeMT5:
     def initialize(self, **kwargs):
         return True
 
+    def terminal_info(self):
+        return SimpleNamespace(path="C:/TestMT5", connected=True)
+
+    def account_info(self):
+        return SimpleNamespace(server="Test-Demo", login=1)
+
+    def symbol_info_tick(self, _symbol):
+        return SimpleNamespace(time=int(getattr(self, "now", datetime.now(UTC)).timestamp()), bid=2700., ask=2700.2)
+
     def copy_rates_from_pos(self, symbol, timeframe, start, limit):
         return np.array([
             (1761033600, 2700.12345, 2702.12345, 2699.12345, 2701.12345, 10, 3, 0),
@@ -50,13 +59,13 @@ class OffsetClockMT5(FakeMT5):
 
     def symbol_info_tick(self, _symbol):
         return SimpleNamespace(
-            time=int((datetime.now(UTC) + timedelta(hours=3)).timestamp()),
+            time=int((getattr(self, "now", datetime.now(UTC)) + timedelta(hours=3)).timestamp()),
             bid=2700.0,
             ask=2700.2,
         )
 
     def copy_rates_from_pos(self, symbol, timeframe, start, limit):
-        future = int((datetime.now(UTC) + timedelta(hours=3)).timestamp())
+        future = int((getattr(self, "now", datetime.now(UTC)) + timedelta(hours=3)).timestamp())
         return np.array([
             (future - 300, 2700.0, 2702.0, 2699.0, 2701.0, 10, 3, 0),
             (future, 2701.0, 2703.0, 2700.0, 2702.0, 12, 4, 0),
@@ -127,9 +136,25 @@ class ConcurrentInitializeMT5(FakeMT5):
         return True
 
 
-def test_latest_mt5_bar_is_marked_forming_and_values_keep_precision():
+def _start_clock_calibration(adapter, monkeypatch):
+    class Clock(datetime):
+        current = datetime(2026, 10, 22, 10, 0, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    monkeypatch.setattr("app.adapters.mt5.datetime", Clock)
+    adapter._mt5.now = Clock.current
+    adapter.candles("XAUUSD", "M5", 2)
+    Clock.current += timedelta(seconds=2)
+    adapter._mt5.now = Clock.current
+
+
+def test_latest_mt5_bar_is_marked_forming_and_values_keep_precision(monkeypatch):
     adapter = MT5Adapter()
     adapter._mt5 = FakeMT5()
+    _start_clock_calibration(adapter, monkeypatch)
     status, reasons, candles = adapter.candles("XAUUSD", "M5", 2)
     assert status == DataStatus.LIVE
     assert reasons == []
@@ -168,9 +193,10 @@ def test_future_broker_candle_timestamp_is_not_returned_as_live_history():
     assert candles == []
 
 
-def test_whole_hour_broker_clock_offset_is_normalized_and_keeps_raw_timestamp():
+def test_whole_hour_broker_clock_offset_is_normalized_and_keeps_raw_timestamp(monkeypatch):
     adapter = MT5Adapter()
     adapter._mt5 = OffsetClockMT5()
+    _start_clock_calibration(adapter, monkeypatch)
 
     quote = adapter.quote("XAUUSD")
     status, reasons, candles = adapter.candles("XAUUSD", "M5", 2)

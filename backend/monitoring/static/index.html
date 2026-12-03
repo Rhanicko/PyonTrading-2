@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PyonTrading · Workflow monitor</title>
+    <link rel="stylesheet" href="/monitor.css" />
+    <script src="/monitor.js" defer></script>
+  </head>
+  <body>
+    <header class="top">
+      <a class="brand" href="/" aria-label="Workflow monitor home"
+        ><span class="mark">P2</span
+        ><span>PyonTrading <small>LOCAL OBSERVABILITY</small></span></a
+      >
+      <div class="connection">
+        <span id="connection" class="badge unverified">Connecting</span>
+        <div class="stream-meta">
+          <span id="stream-status">Awaiting telemetry</span
+          ><small id="updated">Waiting for runtime evidence</small>
+        </div>
+      </div>
+      <div class="actions">
+        <a id="workstation" target="_blank" rel="noopener"
+          >Open workstation ↗</a
+        ><a class="button" href="/api/export" download>Export report</a
+        ><button id="run-checks">Run health checks</button>
+      </div>
+    </header>
+    <main>
+      <section class="heading">
+        <div>
+          <h1>System workflow</h1>
+          <p>Real-time operations · signal research only</p>
+        </div>
+        <div class="legend">
+          <span class="passed">● Passed</span
+          ><span class="warning">● Warning</span
+          ><span class="failed">● Failed</span
+          ><span class="processing">● Processing</span
+          ><span class="unverified">● Unverified</span>
+        </div>
+      </section>
+      <div id="notice" role="status" class="notice" hidden></div>
+      <section
+        id="overview"
+        class="metrics"
+        aria-label="System overview"
+      ></section>
+      <section class="bottom-panel">
+        <nav class="tabs" aria-label="Monitoring sections">
+          <button class="selected" data-tab="workflow" aria-pressed="true">
+            Workflow
+          </button>
+          <button data-tab="activity">Activity logs</button>
+          <button data-tab="errors">Error center</button>
+          <button data-tab="performance">Performance</button>
+          <button data-tab="tests">Test center</button>
+          <button data-tab="coverage">Coverage & limits</button>
+        </nav>
+        <section id="workflow" class="tab-content">
+          <div class="workspace">
+            <section class="graph-panel">
+              <header class="section-head">
+                <div>
+                  <h2>Live workflow</h2>
+                  <p>Motion = recorded activity, not assumed success</p>
+                </div>
+                <div class="graph-tools">
+                  <label class="sr-only" for="group">Workflow section</label
+                  ><select id="group">
+                    <option value="all">All modules</option>
+                    <option value="entry">Access & sources</option>
+                    <option value="research">Research engine</option>
+                    <option value="evidence">
+                      Evidence & delivery
+                    </option></select
+                  ><button id="zoom-out" aria-label="Zoom out">−</button
+                  ><button id="zoom-in" aria-label="Zoom in">+</button
+                  ><button id="fit" aria-label="Fit workflow">Fit</button>
+                </div>
+              </header>
+              <svg
+                id="graph"
+                viewBox="0 0 1080 392"
+                aria-label="Interactive workflow graph"
+              >
+                <defs>
+                  <pattern
+                    id="grid"
+                    width="24"
+                    height="24"
+                    patternUnits="userSpaceOnUse"
+                  >
+                    <circle cx="1" cy="1" r="0.6" fill="#25202e" />
+                  </pattern>
+                </defs>
+                <rect width="1080" height="620" fill="url(#grid)" />
+                <g id="scene">
+                  <g id="edges"></g>
+                  <g id="nodes"></g>
+                </g>
+              </svg>
+              <footer class="graph-footer">
+                <span
+                  id="latest-operation"
+                  title="Drag nodes or empty canvas · Select to inspect · Keyboard: Tab, Enter"
+                  >Waiting for recorded operations</span
+                ><span id="event-count">No activity received</span>
+              </footer>
+            </section>
+            <aside id="inspection" aria-label="Module inspection">
+              <p class="eyebrow">MODULE INSPECTOR</p>
+              <h2>Select a module</h2>
+              <p>Click a node for its status, timing and execution trace.</p>
+            </aside>
+          </div>
+        </section>
+        <section id="activity" class="tab-content" hidden>
+          <div class="section-head">
+            <div>
+              <h2>Execution trail</h2>
+              <p>
+                Correlated spans, not a claim that an entire user workflow
+                succeeded.
+              </p>
+            </div>
+            <form id="trace-form">
+              <label class="sr-only" for="trace-id">Correlation ID</label
+              ><input
+                id="trace-id"
+                maxlength="100"
+                placeholder="Filter by correlation ID"
+              /><button>Trace operation</button
+              ><button type="button" id="clear-trace">Clear</button>
+            </form>
+          </div>
+          <div id="trace-status" role="status"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Observed</th>
+                  <th>Module / operation</th>
+                  <th>State</th>
+                  <th>Duration</th>
+                  <th>Correlation</th>
+                  <th>Result</th>
+                </tr>
+              </thead>
+              <tbody id="event-rows"></tbody>
+            </table>
+          </div>
+        </section>
+        <section id="errors" class="tab-content" hidden>
+          <h2>Error center</h2>
+          <p>
+            Confirmed exceptions / server errors. Overdue operations are
+            warnings, not confirmed failures.
+          </p>
+          <div id="error-list"></div>
+        </section>
+        <section id="performance" class="tab-content" hidden>
+          <h2>Runtime performance</h2>
+          <p>
+            Main process metrics and observer round-trip time. Sampling includes
+            monitoring overhead.
+          </p>
+          <div id="performance-metrics" class="metrics"></div>
+          <svg
+            id="trend"
+            viewBox="0 0 1000 130"
+            aria-label="Runtime response-time trend"
+          ></svg
+          ><small
+            >Last 60 samples · response time in milliseconds · CPU is normalized
+            across logical processors.</small
+          >
+        </section>
+        <section id="tests" class="tab-content" hidden>
+          <div class="section-head">
+            <div>
+              <h2>Test center</h2>
+              <p>Checks do not create signals or change business records.</p>
+            </div>
+            <button id="check-history">Load check history</button>
+          </div>
+          <p id="check-time">No checks executed this session.</p>
+          <div id="check-results"></div>
+          <div class="section-head">
+            <div>
+              <h3>Isolated regression tests</h3>
+              <p>
+                Runs fixed repository suites with temporary data. No broker
+                access or production CRUD.
+              </p>
+            </div>
+            <div class="actions">
+              <label class="sr-only" for="test-suite">Isolated suite</label
+              ><select id="test-suite">
+                <option value="all">All isolated suites</option>
+                <option value="authorization">Authorization</option>
+                <option value="storage">Storage & transactions</option>
+                <option value="streaming">Streaming integration</option></select
+              ><button id="run-tests">Run isolated tests</button>
+            </div>
+          </div>
+          <div id="test-report"></div>
+          <div id="check-history-results"></div>
+        </section>
+        <section id="coverage" class="tab-content" hidden>
+          <h2>Observed versus unverified</h2>
+          <p>
+            An endpoint responding is not proof of a correct database write, a
+            rendered result, or an accurate signal.
+          </p>
+          <ul id="gaps"></ul>
+          <details>
+            <summary>Endpoint inventory (not a passing-test list)</summary>
+            <pre id="endpoints"></pre>
+          </details>
+          <p id="retention"></p>
+        </section>
+      </section>
+      <footer class="page-footer">
+        Read-only companion · loopback only · separate monitoring database ·
+        signal research only, no broker orders
+      </footer>
+    </main>
+  </body>
+</html>

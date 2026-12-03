@@ -61,6 +61,19 @@ def test_coordinator_marks_costs_unavailable_without_broker_point(tmp_path: Path
 
     assert "POINT_VALUE_UNAVAILABLE" in response.reason_codes
     assert all(item.net_points is None for item in response.results)
+    assert all(item.gross_points is None for item in response.results)
+    assert response.risk_analysis["point_available"] is False
+    assert response.risk_analysis["promotion"] == "NOT_APPROVED"
+
+
+def test_simple_backtest_cannot_peek_into_reserved_forward_period(tmp_path):
+    from app.storage.intelligence import freeze_forward_window
+    start = datetime(2026, 10, 1, tzinfo=UTC)
+    database = tmp_path / "reserved.db"
+    freeze_forward_window(database, broker="MetaQuotes-Demo", symbol="XAUUSD", start=start + timedelta(hours=10), end=start + timedelta(days=2), now=start)
+    result = BacktestCoordinator(ArchiveAdapter(source_candles()), database).run("XAUUSD")
+    assert result.completed_candles == 120
+    assert "FORWARD_RESERVATION_EXCLUDED_FROM_TRAINING" in result.reason_codes
 
 
 def test_coordinator_prefers_active_broker_archive_over_a_fresh_adapter_window(tmp_path: Path):

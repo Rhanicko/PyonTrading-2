@@ -7,6 +7,20 @@ from urllib.error import HTTPError
 from app.adapters.calendar import FOREX_FACTORY_CALENDAR_PAGE, MANILA_TIME, ForexFactoryCalendarAdapter
 from app.schemas.market import CalendarEvent, DataStatus, EventsResponse
 
+def test_news_window_keeps_recent_releases_without_changing_default_calendar(monkeypatch):
+    now = datetime.now(UTC)
+    items = [CalendarEvent(title=f"release-{minutes}", currency="USD", impact="Low",
+                           event_time_utc=now + timedelta(minutes=minutes),
+                           event_time_manila=now + timedelta(minutes=minutes), source_url="https://example.test")
+             for minutes in [-400, -20, 30, 1500]]
+    adapter = ForexFactoryCalendarAdapter("https://example.test")
+    monkeypatch.setattr(adapter, "_fetch_events", lambda: items)
+    default = adapter.upcoming_usd_events(limit=16)
+    news = adapter.upcoming_usd_events(limit=16, include_recent=True)
+    assert [item.title for item in default.events] == ["release-30", "release-1500"]
+    assert [item.title for item in news.events] == ["release--20", "release-30"]
+    assert default.risk_events == news.risk_events == []
+
 
 class FakeResponse:
     def __init__(self, payload: bytes) -> None:

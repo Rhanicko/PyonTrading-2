@@ -1,0 +1,327 @@
+
+=== DIRECTORY TREE (max depth 3, source files only) ===
+.agents
+.agents\skills
+.agents\skills\backtest-laboratory
+.agents\skills\backtest-laboratory\SKILL.md
+.agents\skills\economic-news-watcher
+.agents\skills\economic-news-watcher\SKILL.md
+.agents\skills\ict-market-structure
+.agents\skills\ict-market-structure\SKILL.md
+.agents\skills\liquidity-absorption
+.agents\skills\liquidity-absorption\SKILL.md
+.agents\skills\market-microstructure
+.agents\skills\market-microstructure\SKILL.md
+.agents\skills\mt5-data-bridge
+.agents\skills\mt5-data-bridge\SKILL.md
+.agents\skills\multi-timeframe-confluence
+.agents\skills\multi-timeframe-confluence\SKILL.md
+.agents\skills\performance-review
+.agents\skills\performance-review\SKILL.md
+.agents\skills\pre-trade-discipline
+.agents\skills\pre-trade-discipline\SKILL.md
+.agents\skills\pyon-ict-analysis
+.agents\skills\pyon-ict-analysis\SKILL.md
+.agents\skills\pyon-kronos-research
+.agents\skills\pyon-kronos-research\SKILL.md
+.agents\skills\pyon-mt5-integrity
+.agents\skills\pyon-mt5-integrity\SKILL.md
+.agents\skills\pyon-replay-parity
+.agents\skills\pyon-replay-parity\SKILL.md
+.agents\skills\pyon-risk-governor
+.agents\skills\pyon-risk-governor\SKILL.md
+.agents\skills\pyon-training-validation
+.agents\skills\pyon-training-validation\SKILL.md
+.agents\skills\research-coordinator
+.agents\skills\research-coordinator\SKILL.md
+.agents\skills\risk-manager
+.agents\skills\risk-manager\SKILL.md
+.agents\skills\signal-journal
+.agents\skills\signal-journal\SKILL.md
+.agents\skills\signal-postmortem
+.agents\skills\signal-postmortem\SKILL.md
+.agents\skills\strategy-backtesting
+.agents\skills\strategy-backtesting\SKILL.md
+.agents\skills\strategy-orchestrator
+.agents\skills\strategy-orchestrator\SKILL.md
+.agents\skills\trade-risk-validation
+.agents\skills\trade-risk-validation\SKILL.md
+.agents\skills\volume-profile-analysis
+.agents\skills\volume-profile-analysis\SKILL.md
+.agents\skills\vwap-volume-momentum
+.agents\skills\vwap-volume-momentum\SKILL.md
+.agents\skills\xauusd-order-flow
+.agents\skills\xauusd-order-flow\SKILL.md
+.env.example
+.gitignore
+.playwright-cli
+.playwright-cli\console-2026-10-21T13-15-31-220Z.log
+.playwright-cli\console-2026-10-21T13-25-49-655Z.log
+.playwright-cli\console-2026-10-21T13-36-48-025Z.log
+.playwright-cli\console-2026-10-21T13-39-36-125Z.log
+.playwright-cli\console-2026-10-21T13-46-37-043Z.log
+.playwright-cli\console-2026-10-21T13-59-37-778Z.log
+.playwright-cli\console-2026-10-21T14-13-30-834Z.log
+.playwright-cli\console-2026-10-21T14-28-52-007Z.log
+.playwright-cli\console-2026-10-21T22-43-44-904Z.log
+.playwright-cli\console-2026-10-23T10-21-52-876Z.log
+.playwright-cli\console-2026-10-23T10-38-21-908Z.log
+.playwright-cli\console-2026-10-23T10-59-30-548Z.log
+.playwright-cli\console-2026-10-23T11-26-41-366Z.log
+.playwright-cli\console-2026-10-30T00-43-39-797Z.log
+.playwright-cli\console-2026-10-30T00-45-04-381Z.log
+.playwright-cli\console-2026-10-30T00-47-35-254Z.log
+.playwright-cli\console-2026-10-30T01-08-20-151Z.log
+.playwright-cli\console-2026-10-30T05-53-48-905Z.log
+.playwright-cli\console-2026-10-30T06-01-34-192Z.log
+.playwright-cli\console-2026-10-30T06-21-35-700Z.log
+.playwright-cli\console-2026-11-12T14-06-30-522Z.log
+.playwright-cli\console-2026-11-16T12-38-09-144Z.log
+.playwright-cli\console-2026-11-16T13-21-25-180Z.log
+.playwright-cli\console-2026-11-17T00-07-04-365Z.log
+.playwright-cli\console-2026-11-17T00-37-31-084Z.log
+.playwright-cli\console-2026-11-18T10-12-30-097Z.log
+.playwright-cli\console-2026-11-18T10-30-44-765Z.log
+.playwright-cli\console-2026-11-18T10-55-09-048Z.log
+.playwright-cli\console-2026-11-18T11-10-16-950Z.log
+.playwright-cli\console-2026-11-18T11-34-57-441Z.log
+.playwright-cli\console-2026-11-18T12-08-15-283Z.log
+.playwright-cli\console-2026-11-18T12-19-35-155Z.log
+.playwright-cli\console-2026-11-18T12-29-20-351Z.log
+.playwright-cli\console-2026-11-18T12-34-12-166Z.log
+.playwright-cli\console-2026-11-18T12-43-28-739Z.log
+.playwright-cli\console-2026-11-18T12-48-19-962Z.log
+.playwright-cli\console-2026-11-18T22-54-04-543Z.log
+.playwright-cli\console-2026-11-18T23-21-57-924Z.log
+.playwright-cli\console-2026-11-18T23-29-44-164Z.log
+.playwright-cli\console-2026-11-19T00-24-27-205Z.log
+.playwright-cli\console-2026-11-19T00-28-16-369Z.log
+.playwright-cli\console-2026-11-19T00-30-02-366Z.log
+.playwright-cli\console-2026-11-19T14-09-21-177Z.log
+.playwright-cli\console-2026-11-19T14-25-22-781Z.log
+.playwright-cli\console-2026-11-20T03-37-18-636Z.log
+.playwright-cli\console-2026-11-21T10-58-28-859Z.log
+.playwright-cli\console-2026-11-21T23-45-06-721Z.log
+.playwright-cli\console-2026-11-22T00-17-01-002Z.log
+.playwright-cli\console-2026-11-22T00-25-01-595Z.log
+.playwright-cli\console-2026-11-22T00-32-16-604Z.log
+.playwright-cli\console-2026-11-22T01-54-08-613Z.log
+.playwright-cli\console-2026-11-22T02-45-07-707Z.log
+.playwright-cli\console-2026-11-22T03-13-06-180Z.log
+.playwright-cli\page-2026-10-21T13-15-32-259Z.yml
+.playwright-cli\page-2026-10-21T13-25-50-583Z.yml
+.playwright-cli\page-2026-10-21T13-36-48-908Z.yml
+.playwright-cli\page-2026-10-21T13-39-37-176Z.yml
+.playwright-cli\page-2026-10-21T13-46-37-923Z.yml
+.playwright-cli\page-2026-10-21T13-59-39-306Z.yml
+.playwright-cli\page-2026-10-21T14-03-50-544Z.yml
+.playwright-cli\page-2026-10-21T14-13-34-299Z.yml
+.playwright-cli\page-2026-10-21T14-28-52-901Z.yml
+.playwright-cli\page-2026-10-21T14-29-16-298Z.yml
+.playwright-cli\page-2026-10-21T14-32-25-879Z.yml
+.playwright-cli\page-2026-10-21T14-34-21-561Z.yml
+.playwright-cli\page-2026-10-21T22-43-45-762Z.yml
+.playwright-cli\page-2026-10-21T22-43-59-669Z.yml
+.playwright-cli\page-2026-10-21T22-55-01-006Z.yml
+.playwright-cli\page-2026-10-21T22-55-13-687Z.yml
+.playwright-cli\page-2026-10-21T23-10-11-649Z.yml
+.playwright-cli\page-2026-10-21T23-21-22-845Z.yml
+.playwright-cli\page-2026-10-21T23-21-37-248Z.yml
+.playwright-cli\page-2026-10-21T23-23-36-722Z.yml
+.playwright-cli\page-2026-10-23T10-21-54-231Z.yml
+.playwright-cli\page-2026-10-23T10-22-21-688Z.yml
+.playwright-cli\page-2026-10-23T10-22-44-454Z.yml
+.playwright-cli\page-2026-10-23T10-23-10-271Z.yml
+.playwright-cli\page-2026-10-23T10-38-22-803Z.yml
+.playwright-cli\page-2026-10-23T10-38-34-649Z.png
+.playwright-cli\page-2026-10-23T10-39-46-912Z.yml
+.playwright-cli\page-2026-10-23T10-39-53-409Z.png
+.playwright-cli\page-2026-10-23T10-40-21-627Z.yml
+.playwright-cli\page-2026-10-23T10-40-27-772Z.png
+.playwright-cli\page-2026-10-23T10-40-52-304Z.yml
+.playwright-cli\page-2026-10-23T10-40-55-327Z.png
+.playwright-cli\page-2026-10-23T10-59-31-470Z.yml
+.playwright-cli\page-2026-10-23T11-03-50-313Z.yml
+.playwright-cli\page-2026-10-23T11-04-03-022Z.yml
+.playwright-cli\page-2026-10-23T11-26-42-157Z.yml
+.playwright-cli\page-2026-10-23T11-26-48-229Z.yml
+.playwright-cli\page-2026-10-23T11-28-07-865Z.yml
+.playwright-cli\page-2026-10-23T11-28-32-908Z.yml
+.playwright-cli\page-2026-10-23T11-28-50-303Z.yml
+.playwright-cli\page-2026-10-23T11-29-10-185Z.yml
+.playwright-cli\page-2026-10-23T11-29-14-115Z.yml
+.playwright-cli\page-2026-10-23T11-29-17-970Z.yml
+.playwright-cli\page-2026-10-30T00-43-41-978Z.yml
+.playwright-cli\page-2026-10-30T00-45-06-903Z.yml
+.playwright-cli\page-2026-10-30T00-47-37-836Z.yml
+.playwright-cli\page-2026-10-30T01-08-21-474Z.yml
+.playwright-cli\page-2026-10-30T05-53-50-701Z.yml
+.playwright-cli\page-2026-10-30T06-01-35-286Z.yml
+.playwright-cli\page-2026-10-30T06-21-36-879Z.yml
+.playwright-cli\page-2026-10-30T06-22-06-074Z.yml
+.playwright-cli\page-2026-10-30T12-04-19-724Z.yml
+.playwright-cli\page-2026-10-30T12-06-57-337Z.yml
+.playwright-cli\page-2026-10-30T12-07-21-925Z.yml
+.playwright-cli\page-2026-10-30T12-23-39-265Z.yml
+.playwright-cli\page-2026-10-30T12-28-05-406Z.yml
+.playwright-cli\page-2026-11-09T06-00-13-756Z.yml
+.playwright-cli\page-2026-11-09T06-01-40-779Z.yml
+.playwright-cli\page-2026-11-09T06-02-56-487Z.yml
+.playwright-cli\page-2026-11-09T06-03-13-093Z.yml
+.playwright-cli\page-2026-11-09T06-03-43-363Z.yml
+.playwright-cli\page-2026-11-09T06-04-14-568Z.yml
+.playwright-cli\page-2026-11-09T06-19-21-852Z.yml
+.playwright-cli\page-2026-11-09T06-19-39-559Z.yml
+.playwright-cli\page-2026-11-09T06-19-54-964Z.yml
+.playwright-cli\page-2026-11-09T06-20-22-389Z.yml
+.playwright-cli\page-2026-11-12T14-06-33-970Z.yml
+.playwright-cli\page-2026-11-12T14-06-56-003Z.yml
+.playwright-cli\page-2026-11-16T12-38-10-638Z.yml
+.playwright-cli\page-2026-11-16T12-38-59-157Z.yml
+.playwright-cli\page-2026-11-16T12-43-13-390Z.yml
+.playwright-cli\page-2026-11-16T12-54-14-136Z.yml
+.playwright-cli\page-2026-11-16T13-21-26-741Z.yml
+.playwright-cli\page-2026-11-16T13-24-18-951Z.yml
+.playwright-cli\page-2026-11-16T13-27-04-091Z.yml
+.playwright-cli\page-2026-11-17T00-07-07-930Z.yml
+.playwright-cli\page-2026-11-17T00-14-21-766Z.yml
+.playwright-cli\page-2026-11-17T00-37-33-540Z.yml
+.playwright-cli\page-2026-11-17T00-42-25-868Z.yml
+.playwright-cli\page-2026-11-17T00-50-54-626Z.yml
+.playwright-cli\page-2026-11-18T10-12-31-305Z.yml
+.playwright-cli\page-2026-11-18T10-13-14-804Z.yml
+.playwright-cli\page-2026-11-18T10-13-58-088Z.yml
+.playwright-cli\page-2026-11-18T10-19-10-682Z.yml
+.playwright-cli\page-2026-11-18T10-30-45-600Z.yml
+.playwright-cli\page-2026-11-18T10-55-10-555Z.yml
+.playwright-cli\page-2026-11-18T11-10-19-777Z.yml
+.playwright-cli\page-2026-11-18T11-34-58-537Z.yml
+.playwright-cli\page-2026-11-18T12-08-16-464Z.yml
+.playwright-cli\page-2026-11-18T12-19-35-687Z.yml
+.playwright-cli\page-2026-11-18T12-29-21-442Z.yml
+.playwright-cli\page-2026-11-18T12-34-13-276Z.yml
+
+=== STACK DETECTION (manifest files) ===
+No recognized manifest files found in project root.
+
+=== ENTRY POINTS ===
+No common entry points found. Check 'main' or 'scripts.start' in manifest files above.
+
+=== LINTING AND FORMATTING CONFIG ===
+No linting or formatting config files found in project root.
+
+=== ENVIRONMENT VARIABLE TEMPLATES ===
+--- .env.example ---
+# Optional absolute path to terminal64.exe. At PyonTrading startup, this terminal is started
+# once if it is not already running. It uses MT5's own saved login; PyonTrading never receives credentials.
+PYON_MT5_TERMINAL_PATH=
+# Set false to require launching MT5 manually. PyonTrading never relaunches MT5 after you close it.
+PYON_MT5_AUTO_START=true
+# Set only after selecting an exact broker-provided gold symbol in the dashboard.
+PYON_SYMBOL=
+PYON_HOST=127.0.0.1
+PYON_PORT=8765
+PYON_QUOTE_POLL_SECONDS=2
+PYON_RESEARCH_POLL_SECONDS=30
+PYON_RESEARCH_BOOTSTRAP_RETRY_SECONDS=21600
+PYON_TRAINING_INTERVAL_SECONDS=21600
+PYON_DELAYED_SECONDS=5
+PYON_STALE_SECONDS=15
+
+# Public weekly USD calendar (informational values) and official release-schedule refresh.
+PYON_CALENDAR_URL=https://nfs.faireconomy.media/ff_calendar_thisweek.json
+PYON_CALENDAR_TTL_SECONDS=600
+PYON_OFFICIAL_MACRO_TTL_SECONDS=3600
+
+# Optional startup defaults for exact symbols shown by *your connected broker*.
+# Dashboard Context setup validates and persists these dynamically. Do not guess aliases.
+PYON_DXY_SYMBOL=
+PYON_US10Y_SYMBOL=
+PYON_WTI_SYMBOL=
+PYON_VOLATILITY_SYMBOL=
+
+# Required for local research configuration and persisted shadow experiments.
+# Keep this out of source control and never expose it in browser code.
+# Or run .venv\Scripts\python.exe scripts\configure-research-access.py once.
+# A private LOCALAPPDATA\PyonTrading2\operator-token.txt is used when this is blank.
+PYON_OPERATOR_TOKEN=
+# Optional explicit private token-file path; do not put the token itself here.
+PYON_OPERATOR_TOKEN_FILE=
+
+# Optional server-only FRED/ALFRED key. Reference date-vintage data only.
+# Never put provider keys in frontend settings or source control.
+PYON_FRED_API_KEY=
+
+# Optional server-only BEA key for structured, revisable quarterly GDP reference.
+PYON_BEA_API_KEY=
+
+
+
+=== TODO / FIXME / HACK (production code only, test dirs excluded) ===
+None found.
+
+=== GIT RECENT COMMITS (last 20) ===
+ee848cf Improve research validation, live dashboard and session awareness
+c2683f4 Initial PyonTrading 2 research workstation
+
+=== HIGH-CHURN FILES (last 90 days, top 20) ===
+   2 README.md
+   2 backend/app/adapters/calendar.py
+   2 backend/app/adapters/mt5.py
+   2 backend/app/adapters/official_macro.py
+   2 backend/app/analysis/backtesting.py
+   2 backend/app/analysis/professional.py
+   2 backend/app/analysis/quality.py
+   2 backend/app/analysis/technical.py
+   2 backend/app/analysis/training.py
+   2 backend/app/api/routes.py
+   2 backend/app/config.py
+   2 backend/app/main.py
+   2 backend/app/schemas/market.py
+   2 backend/app/services/backtest.py
+   2 backend/app/services/live.py
+   2 backend/app/services/pipeline.py
+   2 backend/app/services/research.py
+   2 backend/app/storage/database.py
+   2 backend/tests/test_backtesting.py
+   2 backend/tests/test_calendar_adapter.py
+
+=== MONOREPO SIGNALS ===
+No monorepo signals detected.
+
+=== CODE METRICS ===
+Total files scanned: 1284
+Total lines of code: 194311
+
+Files by language:
+  Other: 973
+  Python: 176
+  JavaScript: 55
+  TypeScript: 50
+  TypeScript/React: 30
+
+Top 10 largest files:
+data\pyontrading2.db: 268872.0KB
+data\backups\before-backend-upgrade-20261127-222114.sqlite: 264588.0KB
+output\backups\pre-auction-events-schema17-20261122T030500Z.db: 187372.0KB
+output\backups\pre-source-expansion-20261122T021707Z.db: 187252.0KB
+output\backups\pre-fed-documents-20261122T015128Z.db: 187220.0KB
+output\system-audit-2026-11-18\archive-snapshot.db: 60804.0KB
+output\bot-resilience-2026-11-17\before-bots.db: 51108.0KB
+output\signal-availability-2026-11-17\before-update.db: 47960.0KB
+output\official-sources-2026-11-16\before-sources.db: 38572.0KB
+output\intelligence-2026-11-16\before-update.db: 36696.0KB
+
+=== CI/CD PIPELINES ===
+No CI/CD pipelines detected.
+
+=== CONTAINERS & ORCHESTRATION ===
+No containerization configs detected.
+
+=== SECURITY & COMPLIANCE ===
+No security configs detected.
+
+=== PERFORMANCE & TESTING ===
+No performance testing configs detected.
+
+=== SCAN COMPLETE ===

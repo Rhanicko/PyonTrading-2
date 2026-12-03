@@ -159,6 +159,7 @@ def fresh_multi_timeframe_candles(direction: int = 1) -> dict[str, list[Candle]]
                 low=min(open_price, close_price) - 1,
                 close=close_price,
                 tick_volume=10,
+                spread_points=30,
                 completed=index < count - 1,
             ))
         values_by_timeframe[timeframe] = candles
@@ -176,6 +177,23 @@ def test_top_down_validation_separates_bias_setup_trigger_and_optional_timing(tm
     assert stages["TIMING"].required is False
     assert stages["SETUP"].invalidation_price is not None
     assert all(item.source_timestamp_utc <= result.observed_at_utc for item in result.top_down.timeframes)
+
+
+def test_mixed_h4_reports_no_direction_not_a_fabricated_direction_conflict():
+    from app.analysis.confluence import validate_top_down
+    from app.schemas.market import TimeframeEvidence
+
+    now = datetime.now(UTC)
+    evidence = [TimeframeEvidence(timeframe=frame, window_label="test", required_completed_candles=1,
+                completed_candles=1, data_status=DataStatus.LIVE, source_timestamp_utc=now,
+                structure="MIXED_STRUCTURE" if frame == "H4" else "UPWARD_STRUCTURE")
+                for frame in ("D1", "H4", "H1", "M15", "M5", "M1")]
+    result = validate_top_down(evidence, observed_at=now, risk_clear=True)
+    assert result.direction == "NONE"
+    assert result.state != "CONFIRMED"
+    for stage in result.stages[:-1]:
+        assert "NO_DIRECTION_ESTABLISHED" in stage.reason_codes
+        assert "DIRECTION_CONFLICT" not in stage.reason_codes
 
 
 def test_fast_timeframe_cannot_override_opposing_daily_bias(tmp_path):
@@ -314,7 +332,7 @@ def test_research_exposes_aligned_watch_condition_without_issuing_an_order(tmp_p
     assert m5.indicators.range_position_percent is not None
     assert m5.indicators.latest_structure_event is None or m5.indicators.latest_structure_event.startswith(("BULLISH", "BEARISH"))
     assert adapter.requested_timeframes == ["M5", "M15", "H1", "H4", "D1", "M1"]
-    assert adapter.requested_limits == [("M5", 325), ("M15", 277), ("H1", 253), ("H4", 241), ("D1", 241), ("M1", 241)]
+    assert adapter.requested_limits == [("M5", 865), ("M15", 277), ("H1", 253), ("H4", 241), ("D1", 241), ("M1", 241)]
     assert "CONFIRMATION_TIMESTAMPS_RETAINED" in chart_bot.reason_codes
     assert "NOT_A_TRADE_SIGNAL" in chart_bot.reason_codes
     assert result.data_quality is not None
@@ -329,6 +347,10 @@ def test_research_exposes_aligned_watch_condition_without_issuing_an_order(tmp_p
     assert result.professional_analysis.volume_momentum.source_category.value == "BROKER_TICK_PROXY"
     assert result.professional_analysis.estimated_order_flow.source_category.value == "ESTIMATED_DELTA"
     assert result.professional_analysis.market_depth.source_category.value == "UNAVAILABLE"
+    flow_bot = next(bot for bot in result.bots if bot.bot_id == "order_flow")
+    assert flow_bot.state == "BLOCKED"
+    assert flow_bot.data_status != DataStatus.LIVE
+    assert result.professional_analysis.estimated_order_flow.data_status == DataStatus.LIVE
     assert strategy_bot.state == "COLLECTING_EVIDENCE"
     assert "NO_CONFIDENCE_SCORE" in strategy_bot.reason_codes
     assert result.evidence_observations == 1
@@ -388,8 +410,10 @@ def test_research_marks_a_near_high_impact_event_as_elevated_context(tmp_path: P
 
 
 def test_market_screen_returns_watch_long_only_when_strict_gates_align(tmp_path: Path):
+    candles = {timeframe: [bar.model_copy(update={"spread_points": 30}) for bar in bars]
+               for timeframe, bars in multi_timeframe_candles().items()}
     result = ResearchCoordinator(
-        FakeAdapter(multi_timeframe_candles()), FakeCalendar(), tmp_path / "research.db"
+        FakeAdapter(candles), FakeCalendar(), tmp_path / "research.db"
     ).analyze_market("XAUUSD")
 
     assert result.decision == "WATCH_LONG"
@@ -697,3 +721,17 @@ def test_local_strategy_configuration_can_only_reduce_ensemble_eligibility(tmp_p
     assert all(vote.decision == "ABSTAIN" for vote in disabled)
     assert all("STRATEGY_DISABLED_BY_LOCAL_OWNER" in vote.reason_codes for vote in disabled)
     assert "LOCAL_STRATEGY_CONFIGURATION_APPLIED" in result.strategy_ensemble.reason_codes
+def test_momentum_report_preserves_zero_readings_and_labels_missing_values():
+    from types import SimpleNamespace
+    from app.schemas.market import TechnicalIndicators
+
+    now = datetime.now(UTC)
+    primary = SimpleNamespace(source_timestamp_utc=now, indicators=TechnicalIndicators(
+        ema_20=2, ema_60=2, macd_histogram=0, rsi_14=0,
+    ))
+    chart = SimpleNamespace(primary=primary)
+    report = ResearchCoordinator._momentum_bot(now, chart)
+    assert report.facts[0] == "Directional readings: EMA neutral / MACD neutral / RSI-."
+    primary.indicators = TechnicalIndicators()
+    missing = ResearchCoordinator._momentum_bot(now, chart)
+    assert missing.facts[0] == "Directional readings: EMA unavailable / MACD unavailable / RSI unavailable."

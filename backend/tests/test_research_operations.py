@@ -53,6 +53,11 @@ def test_health_distinguishes_service_readiness_from_closed_market_data():
     now = datetime.now(UTC)
     app.state.live_service = SimpleNamespace(
         configured_symbol="XAUUSD",
+        latest_quote=QuoteResponse(
+            observed_at_utc=now, source_timestamp_utc=now - timedelta(hours=1),
+            data_status=DataStatus.MARKET_CLOSED, symbol="XAUUSD",
+            reason_codes=["WEEKEND_OR_MARKET_CLOSED"],
+        ),
         adapter=SimpleNamespace(
             connection=lambda _symbol: SimpleNamespace(
                 source_timestamp_utc=None, data_status=DataStatus.LIVE,
@@ -73,6 +78,36 @@ def test_health_distinguishes_service_readiness_from_closed_market_data():
     assert payload["readiness_scope"] == "HTTP_SERVICE"
     assert payload["market_data_status"] == "MARKET_CLOSED"
     assert payload["market_data_live"] is False
+
+
+def test_health_remains_responsive_when_mt5_is_blocked_and_no_quote_cached():
+    app = FastAPI()
+    app.include_router(routes.router)
+    def blocked(*_args):
+        raise AssertionError("readiness must not call MT5")
+    app.state.live_service = SimpleNamespace(
+        configured_symbol="XAUUSD", latest_quote=None,
+        adapter=SimpleNamespace(connection=blocked, quote=blocked),
+    )
+    with TestClient(app) as client:
+        payload = client.get("/api/health").json()
+    assert payload["ready"] is True
+    assert payload["mt5_terminal_connected"] is None
+    assert payload["market_data_live"] is False
+    assert payload["market_data_status"] == "UNAVAILABLE"
+
+
+def test_health_does_not_claim_old_cached_quote_is_live():
+    app = FastAPI()
+    app.include_router(routes.router)
+    now = datetime.now(UTC)
+    quote = QuoteResponse(observed_at_utc=now - timedelta(minutes=5), source_timestamp_utc=now - timedelta(minutes=5),
+                          data_status=DataStatus.LIVE, symbol="XAUUSD", reason_codes=[])
+    app.state.live_service = SimpleNamespace(configured_symbol="XAUUSD", latest_quote=quote)
+    with TestClient(app) as client:
+        payload = client.get("/api/health").json()
+    assert payload["market_data_live"] is False
+    assert payload["market_data_status"] == "STALE"
 
 
 def _candle(index: int) -> Candle:
@@ -143,6 +178,54 @@ def test_frozen_paper_candidates_are_labelled_only_after_future_completed_bars(t
     assert summary["directional_matches"] == 1
     assert summary["accuracy_percent"] is None
     assert summary["calibration_state"] == "INSUFFICIENT_LABELS"
+
+
+def test_directional_observation_not_recorded_as_paper_candidate(tmp_path):
+    database = tmp_path / "research.db"
+    anchor = _candle(0).open_time_utc
+    record_frozen_research_decision(
+        database, decision_id="not-paper", observed_at_utc=anchor, symbol="XAUUSD", anchor_time_utc=anchor,
+        decision="WATCH_LONG", feature_set_version="research-v3", input_fingerprint="b" * 64,
+        quote_source_timestamp_utc=anchor, quote_bid=4100, quote_ask=4100.3, spread_points=30,
+        data_quality_state="CLEAR", event_risk_state="CLEAR", session_regime="TREND",
+        model_promotion_state="REVIEW_REQUIRED", paper_status="NOT_CREATED", feature_snapshot={}, ensemble={},
+        costs={}, reason_codes=["NO_ORDER_EXECUTION"],
+    )
+    assert label_mature_frozen_decisions(
+        database, symbol="XAUUSD", candles=[_candle(index) for index in range(13)],
+        horizon_bars=12, label_version="paper-candidate-direction-v2", labelled_at_utc=anchor + timedelta(hours=1),
+    ) == 1
+    summary = read_validation_summary(database, symbol="XAUUSD")
+    assert summary["paper_candidates"] == 0
+    assert summary["labelled_candidates"] == 0
+    assert summary["directional_observations"] == 1
+    assert summary["labelled_directional_observations"] == 1
+
+
+def test_legacy_unscoped_overlapping_labels_are_not_reported_as_validated_accuracy(tmp_path):
+    database = tmp_path / "research.db"
+    for index in range(30):
+        anchor = _candle(index).open_time_utc
+        record_frozen_research_decision(
+            database, decision_id=f"candidate-{index}", observed_at_utc=anchor, symbol="XAUUSD",
+            anchor_time_utc=anchor, decision="WATCH_LONG",
+            feature_set_version="v1" if index < 15 else "v2", input_fingerprint=f"{index:064x}",
+            quote_source_timestamp_utc=anchor, quote_bid=4100, quote_ask=4100.3, spread_points=30,
+            data_quality_state="CLEAR", event_risk_state="UPCOMING_USD_EVENT", session_regime="TREND",
+            model_promotion_state="REVIEW_REQUIRED", paper_status="RECORDED", feature_snapshot={}, ensemble={},
+            costs={"spread_points": 30, "commission_points": None, "slippage_points": None},
+            reason_codes=["NO_ORDER_EXECUTION"],
+        )
+    assert label_mature_frozen_decisions(
+        database, symbol="XAUUSD", candles=[_candle(index) for index in range(42)], horizon_bars=12,
+        label_version="paper-candidate-direction-v2", labelled_at_utc=_candle(41).open_time_utc,
+    ) == 30
+    summary = read_validation_summary(database, symbol="XAUUSD")
+    assert summary["labelled_candidates"] == 30
+    assert summary["accuracy_percent"] is None
+    assert summary["walk_forward"]["held_out_labels"] is None
+    assert summary["calibration_state"] == "UNSCOPED_EVIDENCE"
+    assert "UNSCOPED_OVERLAPPING_LABELS_NOT_VALIDATION" in summary["reason_codes"]
 
 
 def test_paper_candidate_is_not_labelled_across_a_missing_m5_bar(tmp_path):
@@ -236,6 +319,28 @@ def test_validation_audits_frozen_signal_proofs_without_calling_them_profitable(
     assert "NOT_PERFORMANCE_VALIDATION" in audit["reason_codes"]
 
 
+def test_validation_audit_avoids_decoding_unrelated_large_review_payloads(tmp_path, monkeypatch):
+    import app.storage.database as storage
+    database = tmp_path / "large-review.db"
+    anchor = _candle(0).open_time_utc
+    record_research_run(
+        database, run_id="large-run", job_id="large-job", observed_at_utc=anchor,
+        symbol="XAUUSD", anchor_time_utc=anchor, trigger="COMPLETED_M5_BAR", data_status="LIVE",
+        feature_set_version="test", source_statuses={}, reason_codes=[],
+        response={"unused_source_data": "x" * 1_000_000, "live_research_watch": {"signal_proof": {
+            "publication_state": "WITHHELD", "checks": [{"code": "DATA_QUALITY_CLEAR", "passed": False}],
+        }}},
+    )
+    original_loads = storage.json.loads
+    def bounded_loads(value, *args, **kwargs):
+        assert len(value) < 100_000, "audit decoded a complete large review instead of its proof"
+        return original_loads(value, *args, **kwargs)
+    monkeypatch.setattr(storage.json, "loads", bounded_loads)
+    audit = storage.read_signal_proof_audit(database, symbol="XAUUSD")
+    assert audit["sampled_runs"] == 1
+    assert audit["failed_checks"] == [{"code": "DATA_QUALITY_CLEAR", "runs": 1}]
+
+
 def test_validation_proof_audit_has_an_explicit_empty_state(tmp_path):
     database = tmp_path / "empty.db"
     anchor = _candle(0).open_time_utc
@@ -285,3 +390,15 @@ def test_operator_guard_rejects_missing_or_incorrect_strategy_control_token(monk
 
     assert missing.value.status_code == 403
     assert incorrect.value.status_code == 403
+def test_unknown_spread_evidence_is_not_reported_as_clear():
+    quote = QuoteResponse(observed_at_utc=datetime.now(UTC), data_status=DataStatus.LIVE, symbol="XAUUSD")
+    report = assess_data_quality(quote, [_candle(index) for index in range(40)], timeframe=timedelta(minutes=5))
+    assert report.spread_state == "UNAVAILABLE"
+    assert report.status == "WATCH"
+    assert "SPREAD_CURRENT_UNAVAILABLE" in report.reason_codes
+
+    quote = quote.model_copy(update={"spread_points": 30})
+    candles = [_candle(index).model_copy(update={"spread_points": 0}) for index in range(40)]
+    report = assess_data_quality(quote, candles, timeframe=timedelta(minutes=5))
+    assert report.status == "WATCH"
+    assert "SPREAD_BASELINE_UNUSABLE" in report.reason_codes

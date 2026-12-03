@@ -1545,12 +1545,6 @@ body {
 .today-events-list small { color: #8fa6b0; font-size: 9px; }
 .impact { border-radius: 5px; }
 
-.lower-grid.automation-grid { grid-template-columns: minmax(0, 1.25fr) minmax(280px, .75fr); }
-.automation-grid .lower-card { min-width: 0; }
-.automation-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 16px 0; }
-.automation-facts div { min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: rgba(7, 16, 23, .55); }
-.automation-facts dt { color: #90aab4; font-size: 11px; }
-.automation-facts dd { overflow-wrap: anywhere; margin: 5px 0 0; color: #eef7f8; font-size: 13px; font-weight: 700; }
 .research-coverage { margin: 14px 0; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: rgba(6, 17, 24, .65); }
 .research-coverage-heading, .research-coverage-summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .research-coverage-heading strong { color: #e5f0f1; font-size: 13px; }
@@ -1560,22 +1554,8 @@ body {
 .research-coverage-summary { margin-top: 9px; }
 .research-coverage-summary strong { color: #f1c967; font-size: 17px; }
 .research-coverage-summary span { color: #f0a8a5; font-size: 12px; font-weight: 700; }
-.research-coverage .automation-facts { margin: 10px 0; }
+.research-coverage .monitoring-facts { margin: 10px 0; }
 .research-coverage small, .research-coverage p { color: #a9bec5; font-size: 11px; line-height: 1.45; }
-.automation-boundary-card .automation-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.automation-boundary-card .automation-facts div:last-child { grid-column: 1 / -1; }
-.automation-controller-card .operator-token-field { max-width: 380px; margin-bottom: 12px; }
-.automation-controller-card > small { display: block; margin: -3px 0 12px; color: #a7bac1; line-height: 1.5; }
-.account-funds { margin: 0 0 14px; padding: 12px; border: 1px solid #335166; border-radius: 10px; background: #0b1720; }
-.account-funds-heading { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 5px 12px; color: #f0f7f8; font-size: 13px; }
-.account-funds-heading span { color: #91afbb; font-size: 11px; }
-.account-funds .automation-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 10px 0; }
-.account-funds .automation-facts dd { font-size: clamp(15px, 1.4vw, 20px); }
-.account-funds p, .account-funds small { color: #a7bac1; font-size: 11px; line-height: 1.5; }
-.account-funds p { margin: 8px 0 0; }
-.automation-boundary-card small { color: #a7bac1; line-height: 1.5; }
-@media (max-width: 800px) { .lower-grid.automation-grid { grid-template-columns: 1fr; } }
-@media (max-width: 480px) { .automation-facts { grid-template-columns: 1fr; } }
 
 @keyframes live-pulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(99, 229, 186, .36); }
@@ -1675,27 +1655,6 @@ body {
   .modal-action.close { z-index: 2; }
 }
 
-.hfm-connection-card { order: -1; border-color: #335166; }
-.hfm-connection-card > small { display: block; margin-top: 12px; color: #a9bdc6; font-size: 12px; line-height: 1.5; }
-.hfm-connection-actions { display: flex; flex-wrap: wrap; gap: 9px; margin: 16px 0; }
-.hfm-connection-actions a { display: inline-flex; align-items: center; min-height: 38px; padding: 8px 13px; border: 1px solid #3b5969; border-radius: 8px; color: #d9eff8; background: #12212c; font-size: 13px; font-weight: 650; text-decoration: none; }
-.hfm-connection-actions a:first-child { border-color: #cfb36a; color: #111b20; background: #e3c675; }
-.hfm-connection-actions a:hover, .hfm-connection-actions a:focus-visible { border-color: #82cfff; outline: 2px solid transparent; box-shadow: 0 0 0 2px rgba(130, 207, 255, .45); }
-.wizard-actions a { color: #d9eff8; font-size: 12px; text-underline-offset: 3px; }
-.wizard-actions a:focus-visible { outline: 2px solid #82cfff; outline-offset: 3px; }
-.hfm-connection-details { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; margin: 12px 0; }
-.hfm-connection-details div { min-width: 0; padding: 11px 12px; border: 1px solid #294252; border-radius: 8px; background: #0b1720; }
-.hfm-connection-details span, .hfm-connection-details strong { display: block; }
-.hfm-connection-details span { margin-bottom: 4px; color: #91afbb; font-size: 11px; }
-.hfm-connection-details strong { overflow-wrap: anywhere; color: #f0f7f8; font-size: 15px; }
-.hfm-account-choice { display: grid; gap: 7px; max-width: 330px; color: #b7cfda; font-size: 13px; font-weight: 650; }
-.hfm-account-choice select { min-height: 40px; border: 1px solid #3b5969; border-radius: 8px; padding: 8px 11px; color: #f0f7f8; background: #0b1720; }
-.hfm-account-choice select:focus-visible { outline: 2px solid #82cfff; outline-offset: 2px; }
-.hfm-selection-state { border-left: 3px solid #e3c675; padding: 8px 11px; background: rgba(227, 198, 117, .08); }
-.hfm-selection-state.matched { border-left-color: #83d8ab; background: rgba(131, 216, 171, .08); }
-.hfm-connection-warning { border-left: 3px solid #e3c675; padding: 8px 11px; background: rgba(227, 198, 117, .08); }
-.hfm-demo-readiness { border-top: 1px solid #294252; padding-top: 11px; }
-@media (max-width: 650px) { .hfm-connection-details { grid-template-columns: 1fr; } .hfm-connection-actions a { width: 100%; } }
 
 /* Trading desk: put the actionable research state ahead of diagnostics. */
 @media (min-width: 1025px) {

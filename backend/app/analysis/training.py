@@ -4,8 +4,7 @@ from dataclasses import dataclass
 from typing import Literal
 from datetime import datetime
 
-from app.analysis.backtesting import STRATEGY_CATALOG, BacktestTrade, HistoricalSignal, StrategyId, contiguous_segment_ids, evaluate_historical_signals
-from app.analysis.technical import completed_candles
+from app.analysis.backtesting import STRATEGY_CATALOG, BacktestTrade, HistoricalSignal, StrategyId, contiguous_segment_ids, evaluate_historical_signals, validated_archive, valid_point, recorded_cost
 from app.schemas.market import Candle
 
 
@@ -49,6 +48,8 @@ class StrategyCalibration:
 
 
 def _trades_for_hold(signals: list[HistoricalSignal], candles: list[Candle], point: float | None, hold_bars: int) -> list[BacktestTrade]:
+    if not valid_point(point):
+        return []
     trades: list[BacktestTrade] = []
     segments = contiguous_segment_ids(candles)
     last_exit: dict[str, int] = {}
@@ -64,7 +65,7 @@ def _trades_for_hold(signals: list[HistoricalSignal], candles: list[Candle], poi
         entry, exit_candle = candles[entry_index], candles[exit_index]
         side = 1 if signal.direction == "LONG" else -1
         gross_points = side * (exit_candle.close - entry.open) / point if point else 0.0
-        spread_cost = float(entry.spread_points) if point and entry.spread_points is not None else None
+        spread_cost = recorded_cost(entry.spread_points, point)
         trades.append(BacktestTrade(
             strategy_id=signal.strategy_id, direction=signal.direction, known_at_index=signal.known_at_index,
             entry_index=entry_index, exit_index=exit_index, gross_points=gross_points,
@@ -99,10 +100,12 @@ def _metrics(trades: list[BacktestTrade]) -> Metrics:
 
 def calibrate_strategies(candles: list[Candle], point: float | None) -> tuple[list[StrategyCalibration], tuple[str, ...]]:
     """Chronologically tune only holding horizon; never use validation/test data to select it."""
-    values = completed_candles(candles)
+    values = validated_archive(candles)
+    if values is None:
+        return [], ("ARCHIVE_PRICE_OR_TIME_INVALID", "NO_MODEL_PROMOTION")
     if len(values) < MIN_TRAINING_CANDLES:
         return [], ("TRAINING_HISTORY_INSUFFICIENT", "NO_MODEL_PROMOTION")
-    if point is None:
+    if not valid_point(point):
         return [], ("POINT_VALUE_UNAVAILABLE", "COSTS_INCOMPLETE", "NO_MODEL_PROMOTION")
 
     signals = evaluate_historical_signals(values)

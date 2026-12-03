@@ -13,3 +13,11 @@ export function newSignalAlert(entries: SignalHistoryEntry[], lastSeenId: string
   return latest.data_status === "LIVE" && latest.signal_proof?.publication_state === "ELIGIBLE"
     && latest.reference_levels && latest.decision !== "NO_TRADE" ? latest : null;
 }
+
+export function signalAlertTransition(entries: SignalHistoryEntry[], lastSeenId: string | null, brokerServer: string, symbol: string, nowMs: number, sourceReady: boolean): { alert: SignalHistoryEntry | null; nextCursor: string | null } {
+  const latest = latestAutomaticSignal(entries, brokerServer, symbol);
+  return {
+    alert: newSignalAlert(entries, lastSeenId, brokerServer, symbol, nowMs, sourceReady),
+    nextCursor: sourceReady && latest ? latest.signal_id : lastSeenId,
+  };
+}

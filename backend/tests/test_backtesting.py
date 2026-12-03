@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 from app.analysis.backtesting import HOLD_BARS, LOOKBACK_BARS, evaluate_historical_signals, run_backtest
 from app.schemas.market import Candle
+import pytest
 
 
 def candle(index: int, close: float, completed: bool = True) -> Candle:
@@ -83,3 +84,30 @@ def test_backtest_excludes_trials_that_cross_missing_candle_intervals():
     assert any(result.completed_trials for result in results)
     assert all(not (trade.known_at_index < 100 <= trade.exit_index) for trade in trades)
     assert "DISCONTINUOUS_TRIALS_EXCLUDED" in reasons
+
+
+@pytest.mark.parametrize("point", [None, 0, -0.01, float("nan"), float("inf")])
+def test_unavailable_point_never_fabricates_zero_gross_movement(point):
+    results, trades, reasons = run_backtest(trending_candles(), point)
+    assert trades
+    assert all(trade.gross_points is None and trade.net_points is None for trade in trades)
+    assert all(result.gross_points is None for result in results)
+    assert any(result.gross_wins > 0 for result in results)  # Direction is observable without point units.
+    assert "POINT_VALUE_UNAVAILABLE" in reasons
+
+
+@pytest.mark.parametrize("spread", [-3, float("nan"), float("inf")])
+def test_invalid_recorded_spread_is_missing_cost_not_a_profit_credit(spread):
+    bars = [bar.model_copy(update={"spread_points": spread}) for bar in trending_candles()]
+    results, trades, _ = run_backtest(bars, .01)
+    assert trades
+    assert all(trade.net_points is None for trade in trades)
+    assert all(result.net_points is None for result in results)
+
+
+def test_invalid_archive_cannot_generate_backtest_performance():
+    bars = trending_candles()
+    bars[100] = bars[100].model_copy(update={"close": float("inf")})
+    results, trades, reasons = run_backtest(bars, .01)
+    assert not results and not trades
+    assert "ARCHIVE_PRICE_OR_TIME_INVALID" in reasons

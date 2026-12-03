@@ -1,0 +1,7 @@
+.monitoring-power { border-block: 1px solid var(--line); padding: 16px 0; margin-block: 16px; }
+.monitoring-power-heading { display: flex; flex-wrap: wrap; gap: 8px 18px; justify-content: space-between; }
+.monitoring-power-heading > span { font-size: 13px; color: var(--accent); }
+.monitoring-power .monitoring-power-toggle { display: flex; align-items: center; gap: 10px; margin-block: 14px 8px; font-size: 15px; }
+.monitoring-power-toggle input { width: 20px; height: 20px; flex-shrink: 0; accent-color: var(--accent); }
+.monitoring-power p { font-size: 13px; line-height: 1.6; color: var(--muted); }
+.monitoring-power-toggle input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }

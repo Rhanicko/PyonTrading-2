@@ -12,7 +12,9 @@ test-results/
 .playwright-cli/
 output/
 .env
-data/*.db
-data/*.db-*
+# Local market archives, monitoring history and nested backups are private.
+data/**/*.db*
+data/**/*.sqlite*
 logs/*.log
+logs/*.lock
 

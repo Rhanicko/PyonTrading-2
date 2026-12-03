@@ -1,7 +1,7 @@
 import { CandlestickSeries, ColorType, createChart, HistogramSeries, LineSeries, type IChartApi, type IPaneApi, type ISeriesApi, type Time, type UTCTimestamp } from "lightweight-charts";
 import { useEffect, useMemo, useRef } from "react";
 import { bollingerSeries, emaSeries, indicatorReadings, tickActivitySeries, tickActivityVwapSessions } from "../services/chartIndicators";
-import { chartViewportStorageKey, defaultViewportRange, loadViewport, visiblePriceRange, type ChartViewportIdentity } from "../services/chartViewport";
+import { activityPaneHeight, chartViewportStorageKey, defaultViewportRange, loadViewport, visiblePriceRange, type ChartViewportIdentity } from "../services/chartViewport";
 import type { Candle } from "../types/api";
 
 export type ChartOverlayKey = "trend" | "vwap" | "bands" | "activity";
@@ -33,6 +33,8 @@ export function PriceChart({ candles, timeframe, overlays, brokerServer, symbol 
   const lowerBandSeries = useRef<LineChartSeries | null>(null);
   const activitySeries = useRef<HistogramChartSeries | null>(null);
   const activityPane = useRef<IPaneApi<Time> | null>(null);
+  const activityVisible = useRef(overlays.activity);
+  activityVisible.current = overlays.activity;
   const fittedViewport = useRef<string | null>(null);
   const viewportIdentity = useMemo<ChartViewportIdentity>(() => ({ brokerServer, symbol, timeframe }), [brokerServer, symbol, timeframe]);
   const viewportIdentityRef = useRef(viewportIdentity);
@@ -58,14 +60,15 @@ export function PriceChart({ candles, timeframe, overlays, brokerServer, symbol 
     upperBandSeries.current = instance.addSeries(LineSeries, { color: "rgba(154, 174, 188, .58)", lineWidth: 1, lineStyle: 2, title: "Bollinger upper", lastValueVisible: false, priceLineVisible: false });
     lowerBandSeries.current = instance.addSeries(LineSeries, { color: "rgba(154, 174, 188, .58)", lineWidth: 1, lineStyle: 2, title: "Bollinger lower", lastValueVisible: false, priceLineVisible: false });
     const pane = instance.addPane();
-    pane.setHeight(94);
+    pane.setHeight(overlays.activity ? activityPaneHeight(element.clientHeight || 512) : 0);
     activityPane.current = pane;
     activitySeries.current = instance.addSeries(HistogramSeries, { title: "MT5 tick activity", priceScaleId: "activity", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false, base: 0 }, pane.paneIndex());
     instance.priceScale("activity", pane.paneIndex()).applyOptions({ visible: false });
-    const observer = new ResizeObserver(() => instance.applyOptions({
-      width: element.clientWidth,
-      height: element.clientHeight || 512,
-    }));
+    const observer = new ResizeObserver(() => {
+      const height = element.clientHeight || 512;
+      instance.applyOptions({ width: element.clientWidth, height });
+      pane.setHeight(activityVisible.current ? activityPaneHeight(height) : 0);
+    });
     const timeScale = instance.timeScale();
     const persistViewport = (range: { from: number; to: number } | null) => {
       if (!range || !fittedViewport.current) return;
@@ -149,7 +152,7 @@ export function PriceChart({ candles, timeframe, overlays, brokerServer, symbol 
     upperBandSeries.current?.applyOptions({ visible: overlays.bands });
     lowerBandSeries.current?.applyOptions({ visible: overlays.bands });
     activitySeries.current?.applyOptions({ visible: overlays.activity });
-    activityPane.current?.setHeight(overlays.activity ? 94 : 0);
+    activityPane.current?.setHeight(overlays.activity ? activityPaneHeight(root.current?.clientHeight || 512) : 0);
   }, [overlays]);
 
   const trend = readings.ema20 === null || readings.ema60 === null ? "UNAVAILABLE" : readings.ema20 > readings.ema60 ? "EMA UP" : readings.ema20 < readings.ema60 ? "EMA DOWN" : "EMA FLAT";

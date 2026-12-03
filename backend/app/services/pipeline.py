@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import sqlite3
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -16,10 +17,13 @@ from app.adapters.calendar import ForexFactoryCalendarAdapter
 from app.adapters.official_macro import OfficialMacroScheduleAdapter
 from app.adapters.mt5 import MT5Adapter
 from app.analysis.training import MIN_TRAINING_CANDLES, calibrate_strategies
+from app.services.intelligence import POLICY_VERSION
 from app.config import settings
 from app.schemas.market import Candle, DataStatus, QuoteResponse
 from app.services.research import AUXILIARY_TIMEFRAME_SPECS, ResearchCoordinator, TIMEFRAME_SPECS
 from app.schemas.market import WalkForwardStrategyResult
+from app.storage.connection import unit_of_work
+from app.observability import observed, recorder
 from app.storage.database import (
     PAPER_OUTCOME_LABEL_VERSION,
     claim_next_research_job,
@@ -39,6 +43,7 @@ from app.storage.database import (
     record_outcome_label,
     record_frozen_research_decision,
     record_research_run,
+    record_research_evidence,
     record_signal_history,
     record_signal_followup,
     record_strategy_journal_events,
@@ -49,7 +54,7 @@ from app.storage.database import (
 )
 
 
-FEATURE_SET_VERSION = "mtf-research-v7-top-down-confirmation"
+FEATURE_SET_VERSION = POLICY_VERSION
 OUTCOME_LABEL_VERSION = "m5-close-direction-v2-contiguous"
 OUTCOME_HORIZON_BARS = 12
 RESEARCH_JOB_TYPE = "RESEARCH_SNAPSHOT_V2_TIMESTAMP_NORMALIZED"
@@ -74,7 +79,8 @@ ARCHIVE_SPECS = (
     ArchiveSpec("H1", 3_600, 1_001),
     ArchiveSpec("H4", 14_400, 601),
     ArchiveSpec("D1", 86_400, 401),
-    ArchiveSpec("M1", 60, 2_001),
+    # Outcome coverage must span more than one day; provider limits still apply.
+    ArchiveSpec("M1", 60, 30_001),
 )
 
 
@@ -94,6 +100,7 @@ class ResearchPipeline:
         database_path: Path,
         configured_symbol: Callable[[], str | None],
         official_macro: OfficialMacroScheduleAdapter | None = None,
+        shadow_validation=None,
     ) -> None:
         self.adapter = adapter
         self.calendar = calendar
@@ -101,12 +108,15 @@ class ResearchPipeline:
         self.database_path = database_path
         self.configured_symbol = configured_symbol
         self.official_macro = official_macro
+        self.shadow_validation = shadow_validation
         self._task: asyncio.Task[None] | None = None
         self._started_at_utc: datetime | None = None
         self._last_cycle_at_utc: datetime | None = None
         self._last_error: str | None = None
-        self._last_bootstrap_at: dict[str, datetime] = {}
-        self._last_calibration_at: dict[str, datetime] = {}
+        self._history_retry_at: dict[tuple[str, str, str], datetime] = {}
+        self._history_errors: dict[tuple[str, str, str], str] = {}
+        self._collection_errors: dict[tuple[str, str, str], str] = {}
+        self._last_calibration_at: dict[tuple[str, str], datetime] = {}
         self._label_backfilled_sources: set[tuple[str, str]] = set()
         self._broker_servers: dict[str, str] = {}
         self._last_connection_status: str | None = None
@@ -120,13 +130,27 @@ class ResearchPipeline:
         self._last_m5_collection_latency_ms: float | None = None
         self._event_loop_lag_ms: float | None = None
         self._worker_failures = 0
+        self._last_failure: dict[str, object] | None = None
+        self._pending_failed_job: tuple[str, list[str]] | None = None
+        self._last_worker_review_diagnostics: dict = {}
+        self._last_publication_check: dict[str, object] | None = None
         self._retry_delay_seconds = settings.research_poll_seconds
         self._control_changed = asyncio.Event()
         self._macro_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pyon-official-schedules")
         self._macro_future: Future | None = None
+        self.on_review: Callable[[dict], None] | None = None
         self._macro_error: str | None = None
+        self._document_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pyon-official-documents")
+        self._document_future: Future | None = None
+        self._document_error: str | None = None
+        self._shadow_error: str | None = None
+        self._calibration_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pyon-calibration")
+        self._calibration_future: Future | None = None
+        self._calibration_error: str | None = None
 
     async def start(self) -> None:
+        if self._task and not self._task.done():
+            return
         recover_interrupted_research_jobs(self.database_path)
         self._started_at_utc = datetime.now(UTC)
         self._task = asyncio.create_task(self._poll(), name="research-worker-pipeline")
@@ -141,6 +165,8 @@ class ResearchPipeline:
             self._task = None
         self._worker.shutdown(wait=False, cancel_futures=True)
         self._macro_worker.shutdown(wait=False, cancel_futures=True)
+        self._document_worker.shutdown(wait=False, cancel_futures=True)
+        self._calibration_worker.shutdown(wait=False, cancel_futures=True)
 
     async def _poll(self) -> None:
         loop = asyncio.get_running_loop()
@@ -152,6 +178,7 @@ class ResearchPipeline:
             except Exception as error:
                 # A failed control-store read must stop new work, not kill the worker.
                 self._last_error = type(error).__name__
+                self._remember_failure(error, "CONTROL_STORE")
                 self._worker_failures += 1
                 try:
                     await asyncio.wait_for(self._control_changed.wait(), timeout=self._retry_delay_seconds)
@@ -194,6 +221,7 @@ class ResearchPipeline:
                 active.result()
             except Exception as error:
                 self._last_error = type(error).__name__
+                self._remember_failure(error, "RESEARCH_CYCLE")
                 self._worker_failures += 1
                 self._cycle_future = None
                 return False
@@ -204,13 +232,15 @@ class ResearchPipeline:
         self._cycle_future = future
         try:
             await asyncio.wait_for(asyncio.shield(future), timeout=settings.research_cycle_timeout_seconds)
-        except TimeoutError:
+        except TimeoutError as error:
             self._last_error = "RESEARCH_CYCLE_TIMEOUT"
+            self._remember_failure(error, "RESEARCH_CYCLE_TIMEOUT")
             self._worker_failures += 1
             return False
         except Exception as error:  # retain an observable failure and keep workers available
             logger.exception("Research cycle failed")
             self._last_error = type(error).__name__
+            self._remember_failure(error, "RESEARCH_CYCLE")
             self._worker_failures += 1
             self._cycle_future = None
             return False
@@ -221,8 +251,19 @@ class ResearchPipeline:
         self._cycle_future = None
         return True
 
+    def _remember_failure(self, error: Exception, stage: str) -> None:
+        code = getattr(error, "sqlite_errorcode", None)
+        self._last_failure = {"at_utc": datetime.now(UTC).isoformat(), "stage": stage,
+                              "error_type": type(error).__name__,
+                              "sqlite_errorcode": code if isinstance(code, int) else None}
+
+    @observed("collector", "worker_cycle")
     def run_once(self) -> None:
         """Run one bounded collection/research/label/calibration cycle for tests and the worker."""
+        if self._pending_failed_job:
+            job_id, reasons = self._pending_failed_job
+            fail_research_job(self.database_path, job_id=job_id, reason_codes=reasons)
+            self._pending_failed_job = None
         if not self._enabled():
             return
         symbol = self.configured_symbol()
@@ -236,14 +277,21 @@ class ResearchPipeline:
         self._last_quote_latency_ms = (perf_counter() - quote_started) * 1_000
         self._last_market_data_status = quote.data_status.value
         self._last_quote_source_timestamp_utc = quote.source_timestamp_utc
-        if quote.data_status != DataStatus.LIVE:
+        history_readable = bool(broker_server) and self._last_connection_status == DataStatus.LIVE.value
+        if not history_readable or quote.data_status not in {DataStatus.LIVE, DataStatus.STALE, DataStatus.DELAYED, DataStatus.MARKET_CLOSED}:
             self._label_mature_runs(symbol, broker_server, now)
-            self._calibrate_if_due(symbol, broker_server, quote, now)
+            self._schedule_calibration(symbol, broker_server, quote, now)
             return
         self._bootstrap_history_if_due(symbol, broker_server, now)
         collection_started = perf_counter()
         latest_m5 = self._collect_recent_completed_candles(symbol, broker_server, now)
         self._last_m5_collection_latency_ms = (perf_counter() - collection_started) * 1_000
+        if quote.data_status != DataStatus.LIVE:
+            # A stale tick must block publication, not recovery of verified
+            # completed broker history needed by existing signal outcomes.
+            self._label_mature_runs(symbol, broker_server, now)
+            self._schedule_calibration(symbol, broker_server, quote, now)
+            return
         if latest_m5 is not None:
             enqueue_research_job(
                 self.database_path,
@@ -274,10 +322,22 @@ class ResearchPipeline:
                 else:
                     self._run_research_job(job, now, quote)
         self._label_mature_runs(symbol, broker_server, now)
-        self._calibrate_if_due(symbol, broker_server, quote, now)
+        self._schedule_calibration(symbol, broker_server, quote, now)
 
     def _schedule_optional_macro_refresh(self) -> None:
-        if not self.official_macro or self._macro_future and not self._macro_future.done():
+        public_macro = getattr(self.coordinator, "public_macro", None)
+        refresh_documents = getattr(public_macro, "refresh_documents_if_due", None)
+        if refresh_documents and (not self._document_future or self._document_future.done()):
+            def refresh_documents_safely():
+                try:
+                    refresh_documents()
+                    self._document_error = None
+                except Exception as error:
+                    logger.exception("Optional document refresh failed")
+                    self._document_error = type(error).__name__
+            self._document_future = self._document_worker.submit(refresh_documents_safely)
+        context = getattr(self.coordinator, "cross_market", None)
+        if not (self.official_macro or public_macro or context) or self._macro_future and not self._macro_future.done():
             return
         if self._macro_future:
             try:
@@ -285,7 +345,24 @@ class ResearchPipeline:
                 self._macro_error = None
             except Exception as error:
                 self._macro_error = type(error).__name__
-        self._macro_future = self._macro_worker.submit(self.official_macro.refresh_if_due)
+        def refresh_optional_sources():
+            failures = []
+            if self.shadow_validation:
+                try:
+                    symbol = self.configured_symbol()
+                    self.shadow_validation.refresh_forward_if_due(self._broker_servers.get(symbol), symbol)
+                except Exception as error:
+                    logger.exception("Prospective model monitoring failed")
+                    failures.append(type(error).__name__)
+            for source in (context, self.official_macro, public_macro):
+                if source:
+                    try:
+                        source.refresh_if_due()
+                    except Exception as error:
+                        logger.exception("Optional macro source refresh failed")
+                        failures.append(type(error).__name__)
+            self._macro_error = ",".join(failures) or None
+        self._macro_future = self._macro_worker.submit(refresh_optional_sources)
 
     def status(self) -> dict[str, object]:
         symbol = self.configured_symbol()
@@ -347,11 +424,25 @@ class ResearchPipeline:
             "symbol": symbol,
             "coverage": coverage,
             "metrics": {
+                "last_review_diagnostics": self._last_worker_review_diagnostics,
                 "optional_macro_refresh_error": self._macro_error,
+                "official_documents_refresh_error": self._document_error,
+                "official_documents_refresh_state": "RUNNING" if self._document_future and not self._document_future.done()
+                                                     else "ERROR" if self._document_error else "IDLE",
+                "shadow_forecast_error": self._shadow_error,
+                "calibration_state": "RUNNING" if self._calibration_future and not self._calibration_future.done()
+                                     else "ERROR" if self._calibration_error else "IDLE",
+                "calibration_error": self._calibration_error,
+                "history_read_errors": {key[2]: error for key, error in list(self._history_errors.items())
+                                        if key[:2] == (self._broker_servers.get(symbol, ""), symbol)},
+                "collection_read_errors": {key[2]: error for key, error in list(self._collection_errors.items())
+                                           if key[:2] == (self._broker_servers.get(symbol, ""), symbol)},
                 "last_cycle_duration_ms": self._last_cycle_duration_ms,
                 "quote_latency_ms": self._last_quote_latency_ms,
                 "m5_collection_latency_ms": self._last_m5_collection_latency_ms,
                 "worker_failures": self._worker_failures,
+                "last_failure": self._last_failure,
+                "last_publication_check": self._last_publication_check,
                 "event_loop_lag_ms": self._event_loop_lag_ms,
                 "pending_jobs": sum(count for state, count in persisted["jobs"].items() if state in {"QUEUED", "RUNNING"}),
             },
@@ -399,22 +490,11 @@ class ResearchPipeline:
         return self._broker_servers.get(symbol, "")
 
     def _bootstrap_history_if_due(self, symbol: str, broker_server: str, now: datetime) -> None:
-        last_attempt = self._last_bootstrap_at.get(symbol)
-        if last_attempt and now - last_attempt < timedelta(seconds=settings.research_bootstrap_retry_seconds):
-            return
-        needs_history = any(
-            count_completed_candles(
-                self.database_path,
-                symbol=symbol,
-                timeframe=spec.timeframe,
-                broker_server=broker_server,
-            ) < spec.bootstrap_limit - 1
-            for spec in ARCHIVE_SPECS
-        )
-        if not needs_history:
-            return
-        self._last_bootstrap_at[symbol] = now
         for spec in ARCHIVE_SPECS:
+            key = (broker_server, symbol, spec.timeframe)
+            retry_at = self._history_retry_at.get(key)
+            if retry_at and now < retry_at:
+                continue
             stored = count_completed_candles(
                 self.database_path,
                 symbol=symbol,
@@ -423,8 +503,12 @@ class ResearchPipeline:
             )
             if stored >= spec.bootstrap_limit - 1:
                 continue
-            status, _reasons, candles = self.adapter.candles(symbol, spec.timeframe, spec.bootstrap_limit)
-            if status == DataStatus.LIVE:
+            try:
+                status, _reasons, candles = self._read_archive_window(symbol, broker_server, spec.timeframe, spec.bootstrap_limit)
+                if status != DataStatus.LIVE:
+                    self._history_errors[key] = status.value
+                    self._history_retry_at[key] = now + timedelta(seconds=settings.research_retry_max_seconds)
+                    continue
                 store_completed_candles(
                     self.database_path,
                     source="MT5",
@@ -435,6 +519,23 @@ class ResearchPipeline:
                     timeframe_seconds=spec.seconds,
                     observed_at_utc=now,
                 )
+                self._history_errors.pop(key, None)
+                self._history_retry_at[key] = now + timedelta(seconds=settings.research_bootstrap_retry_seconds)
+            except Exception as error:
+                logger.exception("History bootstrap failed for %s %s", symbol, spec.timeframe)
+                self._history_errors[key] = type(error).__name__
+                self._history_retry_at[key] = now + timedelta(seconds=settings.research_retry_max_seconds)
+
+    def _read_archive_window(self, symbol: str, broker_server: str, timeframe: str, limit: int):
+        """Verify broker identity around each native read before archive writes."""
+        before = self.adapter.connection(symbol)
+        if not broker_server or before.data_status != DataStatus.LIVE or before.broker_server != broker_server:
+            return DataStatus.SOURCE_ERROR, ["ARCHIVE_SOURCE_IDENTITY_UNVERIFIED"], []
+        result = self.adapter.candles(symbol, timeframe, limit)
+        after = self.adapter.connection(symbol)
+        if after.data_status != DataStatus.LIVE or after.broker_server != broker_server:
+            return DataStatus.SOURCE_ERROR, ["ARCHIVE_SOURCE_CHANGED_DURING_READ"], []
+        return result
 
     def _collect_recent_completed_candles(
         self,
@@ -444,13 +545,25 @@ class ResearchPipeline:
     ) -> Candle | None:
         latest_m5: Candle | None = None
         for spec, research_spec in zip(ARCHIVE_SPECS, (*TIMEFRAME_SPECS, *AUXILIARY_TIMEFRAME_SPECS), strict=True):
-            status, _reasons, candles = self.adapter.candles(
-                symbol,
-                spec.timeframe,
-                research_spec.required_completed_candles + research_spec.indicator_warmup_candles + 1,
-            )
-            if status != DataStatus.LIVE:
+            key = (broker_server, symbol, spec.timeframe)
+            try:
+                limit = research_spec.required_completed_candles + research_spec.indicator_warmup_candles + 1
+                latest = read_completed_candles(self.database_path, symbol=symbol, timeframe=spec.timeframe, broker_server=broker_server, limit=1)
+                if latest:
+                    elapsed_bars = max(0, int((now - latest[-1].open_time_utc).total_seconds() // spec.seconds))
+                    if elapsed_bars >= limit:
+                        # Total archive size says nothing about a recent outage.
+                        # Recover the tail with overlap, capped per timeframe.
+                        limit = min(spec.bootstrap_limit, elapsed_bars + 2)
+                status, reasons, candles = self._read_archive_window(symbol, broker_server, spec.timeframe, limit)
+            except Exception as error:
+                self._collection_errors[key] = type(error).__name__
+                logger.exception("Recent candle read failed for %s %s", symbol, spec.timeframe)
                 continue
+            if status != DataStatus.LIVE:
+                self._collection_errors[key] = " / ".join(reasons) or status.value
+                continue
+            self._collection_errors.pop(key, None)
             store_completed_candles(
                 self.database_path,
                 source="MT5",
@@ -466,6 +579,7 @@ class ResearchPipeline:
                 latest_m5 = max(completed, key=lambda candle: candle.open_time_utc) if completed else None
         return latest_m5
 
+    @observed("research", "research_job")
     def _run_research_job(self, job: dict[str, object], now: datetime, quote: QuoteResponse) -> None:
         job_id = str(job["job_id"])
         symbol = str(job["symbol"])
@@ -485,7 +599,28 @@ class ResearchPipeline:
                 reason_codes=calendar.reason_codes,
                 payload=calendar.model_dump(mode="json"),
             )
-            response = self.coordinator.snapshot(symbol, calendar_response=calendar, quote_snapshot=quote)
+            now = datetime.now(UTC)
+            if not -2 <= (now - quote.observed_at_utc).total_seconds() <= 5:
+                # Bootstrap/calendar I/O may age the original quote. Capture one
+                # fresh source snapshot for BOTH analysis and frozen evidence.
+                quote_started = perf_counter()
+                quote = self.adapter.quote(symbol)
+                self._last_quote_latency_ms = (perf_counter() - quote_started) * 1_000
+                self._last_market_data_status = quote.data_status.value
+                self._last_quote_source_timestamp_utc = quote.source_timestamp_utc
+            captured_inputs: dict = {}
+            diagnostics: dict = {}
+            staged_evidence: dict = {}
+            with recorder.span("analysts", "shared_decision_snapshot"):
+                response = self.coordinator.snapshot(symbol, calendar_response=calendar, quote_snapshot=quote, capture=captured_inputs, diagnostic_capture=diagnostics, persist_evidence=False, staged_evidence=staged_evidence)
+            self._last_worker_review_diagnostics = diagnostics
+            verified_connection = self.adapter.connection(symbol)
+            if (
+                verified_connection.data_status != DataStatus.LIVE
+                or verified_connection.broker_server != self._broker_servers.get(symbol)
+                or self.configured_symbol() != symbol
+            ):
+                raise ValueError("SOURCE_CHANGED_DURING_RESEARCH")
             m5_evidence = next(
                 (item for item in response.analysis_timeframes if item.timeframe == "M5"), None
             )
@@ -503,65 +638,121 @@ class ResearchPipeline:
                 **{f"bot_{bot.bot_id}": bot.data_status.value for bot in response.bots},
                 **{f"timeframe_{item.timeframe}": item.data_status.value for item in response.analysis_timeframes},
             }
-            record_research_run(
-                self.database_path,
-                run_id=str(uuid4()),
-                job_id=job_id,
-                observed_at_utc=now,
-                symbol=symbol,
-                anchor_time_utc=anchor_time_utc,
-                trigger="COMPLETED_M5_BAR",
-                data_status=response.data_status.value,
-                feature_set_version=FEATURE_SET_VERSION,
-                source_statuses=source_statuses,
-                response=response.model_dump(mode="json"),
-                reason_codes=response.reason_codes,
-            )
-            self._freeze_research_decision(
-                symbol=symbol,
-                anchor_time_utc=anchor_time_utc,
-                observed_at_utc=now,
-                quote_snapshot=quote,
-                response=response,
-            )
-            self._record_eligible_signal(symbol, anchor_time_utc, now, response)
-            if response.professional_analysis:
-                record_strategy_journal_events(
-                    self.database_path,
-                    observed_at_utc=now,
-                    symbol=symbol,
-                    candle_open_utc=anchor_time_utc,
-                    disposition=response.professional_analysis.risk_engine.state,
-                    modules=[item.model_dump(mode="json") for item in response.professional_analysis.strategy_modules],
+            from app.storage.intelligence import record_decision
+            with unit_of_work(self.database_path):
+                if staged_evidence:
+                    record_research_evidence(self.database_path, **staged_evidence)
+                record_research_run(
+                    self.database_path, run_id=str(uuid4()), job_id=job_id,
+                    observed_at_utc=now, symbol=symbol, anchor_time_utc=anchor_time_utc,
+                    trigger="COMPLETED_M5_BAR", data_status=response.data_status.value,
+                    feature_set_version=FEATURE_SET_VERSION, source_statuses=source_statuses,
+                    response=response.model_dump(mode="json"), reason_codes=response.reason_codes,
                 )
-            complete_research_job(self.database_path, job_id=job_id, reason_codes=response.reason_codes)
+                self._freeze_research_decision(
+                    symbol=symbol, anchor_time_utc=anchor_time_utc, observed_at_utc=now,
+                    quote_snapshot=quote, response=response,
+                )
+                recorded = record_decision(
+                    self.database_path, broker=self._broker_servers[symbol], symbol=symbol,
+                    anchor=anchor_time_utc, inputs=captured_inputs, response=response,
+                )
+                if recorded:
+                    self._record_eligible_signal(symbol, anchor_time_utc, now, response, quote_snapshot=quote)
+                else:
+                    self._last_publication_check = {"checked_at_utc": datetime.now(UTC), "symbol": symbol,
+                        "state": "NO_NEW_PUBLICATION", "reason_code": "PUBLICATION_DECISION_NOT_NEW"}
+                if response.professional_analysis:
+                    record_strategy_journal_events(
+                        self.database_path, observed_at_utc=now, symbol=symbol,
+                        candle_open_utc=anchor_time_utc,
+                        disposition=response.professional_analysis.risk_engine.state,
+                        modules=[item.model_dump(mode="json") for item in response.professional_analysis.strategy_modules],
+                    )
+                complete_research_job(self.database_path, job_id=job_id, reason_codes=response.reason_codes)
+            if recorded:
+                try:
+                    from app.storage.shadow_research import record_forward_forecast
+                    identity = f"{self._broker_servers[symbol]}|{symbol}|{anchor_time_utc.isoformat()}|{response.decision_trace.policy_version}"
+                    record_forward_forecast(self.database_path, broker=self._broker_servers[symbol], symbol=symbol, now=datetime.now(UTC),
+                        row={"record_id": hashlib.sha256(identity.encode()).hexdigest(), "observed_at_utc": response.observed_at_utc.isoformat(),
+                             "inputs": captured_inputs, "response": response.model_dump(mode="json")})
+                    self._shadow_error = None
+                except Exception as error:
+                    self._shadow_error = type(error).__name__
+                    logger.exception("Optional shadow forecast failed; core research remains unchanged")
+            if recorded and self.on_review:
+                try:
+                    self.on_review({"symbol": symbol, "broker_server": self._broker_servers[symbol], "decision_id": response.decision_trace.decision_id})
+                except Exception:
+                    logger.exception("Research review stream notification failed; durable catch-up remains available")
         except Exception as error:
-            fail_research_job(
-                self.database_path,
-                job_id=job_id,
-                reason_codes=["RESEARCH_WORKER_ERROR", type(error).__name__],
-            )
+            self._last_publication_check = {"checked_at_utc": datetime.now(UTC), "symbol": symbol,
+                "state": "ERROR", "reason_code": "RESEARCH_REVIEW_NOT_COMMITTED"}
+            sqlite_name = getattr(error, "sqlite_errorname", "") if isinstance(error, sqlite3.Error) else ""
+            sqlite_reason = [sqlite_name] if isinstance(sqlite_name, str) and sqlite_name.startswith("SQLITE_") and sqlite_name.replace("_", "").isalnum() else []
+            reasons = ["RESEARCH_WORKER_ERROR", type(error).__name__, *sqlite_reason, *(["SOURCE_CHANGED_DURING_RESEARCH"] if str(error) == "SOURCE_CHANGED_DURING_RESEARCH" else [])]
+            self._pending_failed_job = (job_id, reasons)
+            fail_research_job(self.database_path, job_id=job_id, reason_codes=reasons)
+            self._pending_failed_job = None
             raise
 
-    def _record_eligible_signal(self, symbol: str, anchor_time_utc: datetime, now: datetime, response: object) -> None:
+    @observed("publication", "eligibility_check")
+    def _record_eligible_signal(self, symbol: str, anchor_time_utc: datetime, now: datetime, response: object,
+                                *, quote_snapshot: QuoteResponse | None = None) -> None:
         """Freeze one qualified research alert for its completed M5 candle."""
         from app.schemas.market import ResearchResponse
 
+        published_at = datetime.now(UTC)
+        self._last_publication_check = {"checked_at_utc": published_at, "symbol": symbol,
+            "state": "WITHHELD", "reason_code": "PUBLICATION_PROOF_NOT_ELIGIBLE"}
         if not isinstance(response, ResearchResponse):
             return
         controls = read_operations_status(self.database_path)
         if controls["kill_switch_enabled"] or not controls["research_pipeline_enabled"]:
+            self._last_publication_check["reason_code"] = "PUBLICATION_RESEARCH_PAUSED"
             return
         watch = response.live_research_watch
         proof = watch.signal_proof if watch else None
         broker_server = self._broker_servers.get(symbol, "")
         if not (
             broker_server and watch and proof and proof.publication_state == "ELIGIBLE"
+            and proof.checks and all(check.passed for check in proof.checks)
             and watch.lifecycle == "ACTIVE_RESEARCH_WATCH" and watch.reference_levels
+            and watch.symbol == symbol and response.symbol == symbol and watch.data_status == DataStatus.LIVE
             and watch.active_from_utc == anchor_time_utc + TIMEFRAME_SPECS[0].duration
-            and watch.expires_at_utc and now < watch.expires_at_utc
+            and watch.expires_at_utc
             and response.data_status == DataStatus.LIVE
         ):
+            return
+        levels = watch.reference_levels
+        if (quote_snapshot is None or quote_snapshot.symbol != symbol or quote_snapshot.data_status != DataStatus.LIVE
+            or quote_snapshot.source_timestamp_utc is None or quote_snapshot.tick_age_seconds is None
+            or not 0 <= quote_snapshot.tick_age_seconds <= 5
+            or quote_snapshot.observed_at_utc != levels.quote_observed_at_utc):
+            self._last_publication_check["reason_code"] = "PUBLICATION_QUOTE_NOT_CURRENT"
+            return
+        if levels.source_candle_close_utc != watch.active_from_utc:
+            self._last_publication_check["reason_code"] = "PUBLICATION_ANCHOR_MISMATCH"
+            return
+        try:
+            connection = self.adapter.connection(symbol)
+            source_current = (self.configured_symbol() == symbol and connection.data_status == DataStatus.LIVE
+                              and connection.broker_server == broker_server)
+        except Exception:
+            source_current = False
+        if not source_current:
+            self._last_publication_check["reason_code"] = "PUBLICATION_SOURCE_CHANGED"
+            return
+        published_at = datetime.now(UTC)
+        self._last_publication_check["checked_at_utc"] = published_at
+        if published_at >= watch.expires_at_utc:
+            self._last_publication_check["reason_code"] = "PUBLICATION_REVIEW_EXPIRED"
+            return
+        quote_age = (published_at - levels.quote_observed_at_utc).total_seconds()
+        tick_age = (published_at - quote_snapshot.source_timestamp_utc).total_seconds()
+        if not -2 <= quote_age <= 5 or not 0 <= tick_age <= 5 or published_at < watch.active_from_utc:
+            self._last_publication_check["reason_code"] = "PUBLICATION_QUOTE_NOT_CURRENT"
             return
         decision = "WATCH_LONG" if watch.direction == "LONG_CONTEXT" else "WATCH_SHORT" if watch.direction == "SHORT_CONTEXT" else None
         if decision is None:
@@ -570,13 +761,25 @@ class ResearchPipeline:
             "broker_server": broker_server,
             "feature_set_version": FEATURE_SET_VERSION,
             "watch": watch.model_dump(mode="json"),
+            "quote": quote_snapshot.model_dump(mode="json"),
+            "case_context": {
+                "version": "signal-case-context-v1",
+                "captured_at_utc": response.model_dump(mode="json", include={"observed_at_utc"})["observed_at_utc"],
+                "quote": quote_snapshot.model_dump(mode="json"),
+                "session_regime": response.session_regime.model_dump(mode="json") if response.session_regime else None,
+                "data_quality": response.data_quality.model_dump(mode="json") if response.data_quality else None,
+                "event_risk_state": response.event_risk_state,
+                "strategy_ensemble": response.strategy_ensemble.model_dump(mode="json") if response.strategy_ensemble else None,
+                "analysis_timeframes": [item.model_dump(mode="json") for item in
+                    (response.top_down.timeframes if response.top_down else response.analysis_timeframes)],
+            },
         }
         serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         identity = f"{broker_server}|{symbol}|{anchor_time_utc.isoformat()}|{decision}|{FEATURE_SET_VERSION}"
-        record_signal_history(
+        saved = record_signal_history(
             self.database_path,
             signal_id="auto-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32],
-            provided_at_utc=watch.observed_at_utc,
+            provided_at_utc=published_at,
             symbol=symbol,
             source=watch.source,
             source_timestamp_utc=watch.source_timestamp_utc,
@@ -590,7 +793,12 @@ class ResearchPipeline:
             input_fingerprint=hashlib.sha256(serialized.encode("utf-8")).hexdigest(),
             reason_codes=list(dict.fromkeys([*watch.reason_codes, *proof.reason_codes])),
             payload=payload,
+            publication_deadline_utc=watch.expires_at_utc,
+            quote_observed_at_utc=levels.quote_observed_at_utc,
+            publication_tick_timestamp_utc=quote_snapshot.source_timestamp_utc,
         )
+        self._last_publication_check.update(state="ELIGIBLE_RECORDED" if saved else "NO_NEW_PUBLICATION",
+            reason_code="PUBLICATION_CURRENT" if saved else "PUBLICATION_FINAL_GUARD_OR_DUPLICATE")
 
     def _label_mature_runs(self, symbol: str, broker_server: str, now: datetime) -> None:
         source_key = (symbol, broker_server)
@@ -735,6 +943,33 @@ class ResearchPipeline:
             ],
         )
 
+    def _schedule_calibration(self, symbol: str, broker_server: str, quote: QuoteResponse, now: datetime) -> None:
+        """One historical task at a time, outside the completed-bar review queue."""
+        if self._calibration_future and not self._calibration_future.done():
+            return
+        if self._calibration_future:
+            try:
+                self._calibration_future.result()
+            except Exception:
+                pass  # Error is already logged and exposed by this optional worker.
+        last = self._last_calibration_at.get((broker_server, symbol))
+        if last and now - last < timedelta(seconds=settings.training_interval_seconds):
+            return
+
+        def calibrate():
+            try:
+                self._calibrate_if_due(symbol, broker_server, quote, now)
+                self._calibration_error = None
+            except Exception as error:
+                self._calibration_error = type(error).__name__
+                logger.exception("Historical calibration failed; live research continues")
+                raise
+        try:
+            self._calibration_future = self._calibration_worker.submit(calibrate)
+        except RuntimeError as error:
+            self._calibration_error = type(error).__name__
+            logger.exception("Historical calibration worker unavailable; live research continues")
+
     def _calibrate_if_due(
         self,
         symbol: str,
@@ -742,7 +977,7 @@ class ResearchPipeline:
         quote: QuoteResponse,
         now: datetime,
     ) -> None:
-        last_calibration = self._last_calibration_at.get(symbol)
+        last_calibration = self._last_calibration_at.get((broker_server, symbol))
         if last_calibration and now - last_calibration < timedelta(seconds=settings.training_interval_seconds):
             return
         candles = read_completed_candles(
@@ -753,7 +988,13 @@ class ResearchPipeline:
             broker_server=broker_server,
         )
         point = quote.point if quote.point is not None and quote.point > 0 else None
+        from app.storage.intelligence import training_cutoff
+        cutoff = training_cutoff(self.database_path, broker=broker_server, symbol=symbol)
+        if cutoff:
+            candles = [bar for bar in candles if bar.open_time_utc + TIMEFRAME_SPECS[0].duration <= cutoff]
         calibrations, reason_codes = calibrate_strategies(candles, point)
+        if cutoff:
+            reason_codes = (*reason_codes, "FORWARD_RESERVATION_EXCLUDED_FROM_TRAINING")
         dataset_start = candles[0].open_time_utc if candles else None
         dataset_end = candles[-1].open_time_utc if candles else None
         state = "REVIEW_REQUIRED" if calibrations else "INSUFFICIENT_DATA"
@@ -771,7 +1012,8 @@ class ResearchPipeline:
             dataset_candles=len(candles),
             feature_set_version=FEATURE_SET_VERSION,
             metrics={"calibration_count": len(calibrations), "minimum_candles": MIN_TRAINING_CANDLES},
-            payload={"calibrations": [WalkForwardStrategyResult(**asdict(item)).model_dump(mode="json") for item in calibrations]},
+            payload={"broker_server": broker_server,
+                     "calibrations": [WalkForwardStrategyResult(**asdict(item)).model_dump(mode="json") for item in calibrations]},
             reason_codes=list(reason_codes),
         )
-        self._last_calibration_at[symbol] = now
+        self._last_calibration_at[(broker_server, symbol)] = now

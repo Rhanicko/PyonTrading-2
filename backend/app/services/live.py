@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from typing import Any, Callable
 
@@ -10,6 +11,11 @@ from app.adapters.mt5 import MT5Adapter
 from app.config import settings
 from app.schemas.market import Candle, DataStatus, QuoteResponse
 from app.storage.database import record_evaluation
+from app.observability import observed, recorder
+
+
+CLIENT_SEND_TIMEOUT_SECONDS = .5
+logger = logging.getLogger(__name__)
 
 
 class LiveService:
@@ -18,6 +24,7 @@ class LiveService:
         self.configured_symbol = configured_symbol
         self.sequence = 0
         self.clients: set[WebSocket] = set()
+        self._client_send_locks: dict[WebSocket, asyncio.Lock] = {}
         self._task: asyncio.Task[None] | None = None
         self._forming_m5: Candle | None = None
         self._poll_count = 0
@@ -27,6 +34,8 @@ class LiveService:
         self.on_completed_bar: Callable[[str | None, Candle], None] | None = None
 
     async def start(self) -> None:
+        if self._task and not self._task.done():
+            return
         self._task = asyncio.create_task(self._poll(), name="mt5-quote-poller")
 
     async def stop(self) -> None:
@@ -36,6 +45,7 @@ class LiveService:
                 await self._task
             except asyncio.CancelledError:
                 pass
+            self._task = None
         shutdown = getattr(self.adapter, "shutdown", None)
         if callable(shutdown):
             shutdown()
@@ -44,7 +54,10 @@ class LiveService:
         while True:
             try:
                 generation, symbol = self._source_generation, self.configured_symbol
-                quote = await asyncio.to_thread(self.adapter.quote, symbol)
+                with recorder.span("source", "quote_poll") as outcome:
+                    quote = await asyncio.to_thread(self.adapter.quote, symbol)
+                    if quote.data_status != DataStatus.LIVE:
+                        outcome["status"], outcome["reason"] = "warning", quote.data_status.value
                 if generation == self._source_generation:
                     self.latest_quote = quote
                     await self.broadcast("quote", quote.model_dump(mode="json"))
@@ -54,7 +67,13 @@ class LiveService:
                     if self._poll_count % 5 == 0 and generation == self._source_generation:
                         await self.broadcast("heartbeat", {"data_status": quote.data_status.value, "reason_codes": quote.reason_codes})
             except Exception as error:  # keep polling observable without presenting fake data
-                await self.broadcast("provider_status", {"data_status": "SOURCE_ERROR", "reason_codes": ["QUOTE_POLLER_ERROR", type(error).__name__]})
+                if generation == self._source_generation:
+                    if self.latest_quote is not None:
+                        self.latest_quote = self.latest_quote.model_copy(update={
+                            "data_status": DataStatus.SOURCE_ERROR,
+                            "reason_codes": ["QUOTE_POLLER_ERROR", type(error).__name__],
+                        })
+                    await self.broadcast("provider_status", {"data_status": "SOURCE_ERROR", "reason_codes": ["QUOTE_POLLER_ERROR", type(error).__name__]})
             await asyncio.sleep(settings.quote_poll_seconds)
 
     async def _publish_m5_bar_state(self, quote: QuoteResponse | None = None) -> None:
@@ -123,15 +142,34 @@ class LiveService:
 
     def unregister(self, websocket: WebSocket) -> None:
         self.clients.discard(websocket)
+        self._client_send_locks.pop(websocket, None)
 
+    @observed("stream", "websocket_send")
     async def send(self, websocket: WebSocket, event_type: str, payload: dict[str, Any]) -> None:
-        self.sequence += 1
-        await websocket.send_json({"type": event_type, "sequence": self.sequence, "observed_at_utc": datetime.now(UTC).isoformat(), "payload": payload})
+        lock = self._client_send_locks.setdefault(websocket, asyncio.Lock())
+        try:
+            # Bound both queueing and wire time. Concurrent quote/review events
+            # cannot interleave writes or hold the poller indefinitely.
+            async with asyncio.timeout(CLIENT_SEND_TIMEOUT_SECONDS):
+                async with lock:
+                    self.sequence += 1
+                    await websocket.send_json({"type": event_type, "sequence": self.sequence, "observed_at_utc": datetime.now(UTC).isoformat(), "payload": payload})
+        except Exception as error:
+            self.unregister(websocket)
+            logger.warning("Live client removed after send failure: %s", type(error).__name__)
+            close = getattr(websocket, "close", None)
+            if callable(close):
+                try:
+                    await asyncio.wait_for(close(code=1013), timeout=CLIENT_SEND_TIMEOUT_SECONDS)
+                except Exception:
+                    pass
+            raise
 
     async def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
-        for client in list(self.clients):
+        async def deliver(client):
             try:
                 await self.send(client, event_type, payload)
             except Exception:
-                self.unregister(client)
+                pass  # send() removes/closes the failed peer; other peers continue.
+        await asyncio.gather(*(deliver(client) for client in list(self.clients)))
 

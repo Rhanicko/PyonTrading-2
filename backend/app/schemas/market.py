@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -42,37 +42,6 @@ class ConnectionResponse(ApiEnvelope):
     gold_symbols: list[SymbolSummary] = Field(default_factory=list)
 
 
-class HfmDemoStatus(ApiEnvelope):
-    """A credential-free view of the locally logged-in demo account."""
-
-    source: str = "MT5_HFM_DEMO"
-    ready: bool = False
-    account_mode: Literal["DEMO", "LIVE", "UNKNOWN"] = "UNKNOWN"
-    broker_server: str | None = None
-    configured_symbol: str | None = None
-
-
-class HfmAccountStatus(ApiEnvelope):
-    """Credential-free status of the active local HFM MT5 session."""
-
-    source: str = "MT5_HFM_ACCOUNT"
-    connected: bool = False
-    account_mode: Literal["DEMO", "LIVE", "UNKNOWN"] = "UNKNOWN"
-    broker_server: str | None = None
-    account_id_suffix: str | None = None
-    configured_symbol: str | None = None
-
-
-class HfmAccountFinancials(ApiEnvelope):
-    """USD account values from one verified local MT5 account observation."""
-
-    source: str = "MT5_HFM_ACCOUNT"
-    account_mode: Literal["DEMO", "LIVE", "UNKNOWN"] = "UNKNOWN"
-    broker_server: str | None = None
-    account_id_suffix: str | None = None
-    currency: str | None = None
-    balance: float | None = None
-    equity: float | None = None
 
 
 class SymbolsResponse(ApiEnvelope):
@@ -298,10 +267,11 @@ class SourceCapability(BaseModel):
     """A source setup check, with capability separate from current availability."""
 
     source_id: Literal[
-        "MT5_TERMINAL", "BROKER_CANDLES", "BROKER_TICK_ACTIVITY", "BROKER_DEPTH",
+        "MT5_TERMINAL", "BROKER_QUOTE", "BROKER_CANDLES", "BROKER_TICK_ACTIVITY", "BROKER_DEPTH",
         "USD_CALENDAR", "CROSS_MARKET_CONTEXT", "LICENSED_FUTURES_FLOW",
     ]
     label: str
+    requirement: Literal["REQUIRED", "SUPPORTING", "OPTIONAL"]
     data_status: DataStatus
     state: Literal["READY", "ACTION_REQUIRED", "UNAVAILABLE"]
     source_category: VolumeSourceCategory = VolumeSourceCategory.UNAVAILABLE
@@ -314,6 +284,7 @@ class SourceCapability(BaseModel):
 class SourceCapabilitiesResponse(ApiEnvelope):
     source: str = "PYONTRADING2_SOURCE_SETUP"
     symbol: str | None = None
+    broker_server: str | None = None
     capabilities: list[SourceCapability] = Field(default_factory=list)
     archives: list[HistoricalArchiveCoverage] = Field(default_factory=list)
 
@@ -384,6 +355,7 @@ class StrategySetting(BaseModel):
 class StrategySettingsResponse(ApiEnvelope):
     source: str = "PYONTRADING2_LOCAL_STRATEGY_SETTINGS"
     symbol: str | None = None
+    controls_available: bool = False
     settings: list[StrategySetting] = Field(default_factory=list)
 
 
@@ -406,6 +378,77 @@ class SignalForwardOutcome(BaseModel):
     directional_state: Literal["FAVORABLE", "ADVERSE", "FLAT"]
     source: Literal["MT5_COMPLETED_M5_CANDLES"]
     labelled_at_utc: datetime
+
+
+class SignalLevelOutcome(BaseModel):
+    """Observed broker-candle thresholds, not execution or P&L evidence."""
+
+    label_version: str
+    state: Literal["UNAVAILABLE", "TRACKING", "TP1_TOUCHED", "TP2_TOUCHED", "SL_TOUCHED", "TP1_THEN_SL", "AMBIGUOUS", "HORIZON_ENDED", "DATA_GAP", "AWAITING_DATA"]
+    review_state: Literal["CURRENT", "EXPIRED", "UNKNOWN"]
+    source: Literal["MT5_COMPLETED_BROKER_CANDLES"]
+    timeframe: Literal["M1", "M5"]
+    tracking_end_utc: datetime | None = None
+    observed_through_utc: datetime | None = None
+    entry_touched_at_utc: datetime | None = None
+    tp1_touched_at_utc: datetime | None = None
+    tp2_touched_at_utc: datetime | None = None
+    stop_touched_at_utc: datetime | None = None
+    first_barrier: Literal["NONE", "SL", "TP1", "AMBIGUOUS"]
+    coverage_state: Literal["UNAVAILABLE", "COMPLETE", "GAPS", "PENDING"]
+    expected_bars: int
+    observed_bars: int
+    excluded_prefix_seconds: int
+    favorable_excursion_r: float | None = None
+    adverse_excursion_r: float | None = None
+    reason_codes: list[str] = Field(default_factory=list)
+
+
+class SignalLifetimeFollowup(BaseModel):
+    horizon_minutes: Literal[15, 60, 240, 1440]
+    outcome: SignalLevelOutcome
+
+
+class SignalLifetimeReview(BaseModel):
+    state: Literal["CURRENT", "EXPIRED", "UNKNOWN"]
+    scheduled_at_utc: datetime | None = None
+
+
+class SignalLifetimeInvalidation(BaseModel):
+    state: Literal["NOT_TRACKED"] = "NOT_TRACKED"
+    invalidated_at_utc: None = None
+
+
+class SignalLifetimeEstimate(BaseModel):
+    state: Literal["NOT_ESTABLISHED"] = "NOT_ESTABLISHED"
+    predicted_range_minutes: None = None
+    reason: str = "No validated prospective duration model is available."
+
+
+class SignalLifetimeResponse(BaseModel):
+    signal_id: str
+    broker_server: str
+    symbol: str
+    provided_at_utc: datetime
+    case_context: dict | None = None
+    review: SignalLifetimeReview
+    invalidation: SignalLifetimeInvalidation = Field(default_factory=SignalLifetimeInvalidation)
+    duration_estimate: SignalLifetimeEstimate = Field(default_factory=SignalLifetimeEstimate)
+    followups: list[SignalLifetimeFollowup]
+    limitations: list[str] = Field(default_factory=lambda: ["PRICE_TOUCH_NOT_FILL", "INTRABAR_ORDER_UNVERIFIED", "NO_AUTOMATIC_PROMOTION"])
+
+
+class SignalOutcomeSummary(BaseModel):
+    automatic_signals: int
+    overlapping_clusters: int
+    favorable_closes: int
+    adverse_closes: int
+    outcome_counts: dict[str, int]
+    performance_state: str
+    reason_codes: list[str]
+    offset: int = 0
+    has_more: bool = False
+    scope: Literal["CURRENT_PAGE_SAME_BROKER"] = "CURRENT_PAGE_SAME_BROKER"
 
 
 class SignalHistoryEntry(BaseModel):
@@ -432,11 +475,15 @@ class SignalHistoryEntry(BaseModel):
     signal_proof: ResearchSignalProof | None = None
     expires_at_utc: datetime | None = None
     forward_outcome: SignalForwardOutcome | None = None
+    level_outcome: SignalLevelOutcome | None = None
 
 
 class SignalHistoryResponse(ApiEnvelope):
     source: str = "PYONTRADING2_SIGNAL_HISTORY"
+    broker_server: str | None = None
+    symbol: str | None = None
     entries: list[SignalHistoryEntry] = Field(default_factory=list)
+    outcome_summary: SignalOutcomeSummary | None = None
 
 
 class StrategyJournalEvent(BaseModel):
@@ -459,6 +506,9 @@ class StrategyJournalResponse(ApiEnvelope):
 
 
 class ResearchBotReport(BaseModel):
+    decision_id: str | None = None
+    role: str = "CONTEXT"
+    dependency_ids: list[str] = Field(default_factory=list)
     bot_id: Literal["quality", "chart", "momentum", "calendar", "context", "liquidity", "volume", "order_flow", "risk", "strategy", "postmortem"]
     label: str
     source: str
@@ -573,9 +623,11 @@ class ValidationSummary(BaseModel):
     total_frozen_decisions: int = Field(ge=0)
     paper_candidates: int = Field(ge=0)
     labelled_candidates: int = Field(ge=0)
+    directional_observations: int = Field(default=0, ge=0)
+    labelled_directional_observations: int = Field(default=0, ge=0)
     directional_matches: int = Field(ge=0)
     accuracy_percent: float | None = Field(default=None, ge=0, le=100)
-    calibration_state: Literal["INSUFFICIENT_LABELS", "REVIEW_REQUIRED"]
+    calibration_state: Literal["INSUFFICIENT_LABELS", "UNSCOPED_EVIDENCE", "REVIEW_REQUIRED"]
     walk_forward: dict[str, int | float | None] = Field(default_factory=dict)
     regime_counts: dict[str, int] = Field(default_factory=dict)
     maximum_drawdown_points: float | None = None
@@ -657,7 +709,19 @@ class TopDownValidation(BaseModel):
     reason_codes: list[str] = Field(default_factory=lambda: ["UNVALIDATED_RULES", "NO_ORDER_EXECUTION"])
 
 
+class DecisionTrace(BaseModel):
+    decision_id: str
+    policy_version: str
+    input_fingerprint: str
+    evaluated_at_utc: datetime
+    probability_state: Literal["NOT_ESTABLISHED"] = "NOT_ESTABLISHED"
+    costs_state: Literal["INCOMPLETE"] = "INCOMPLETE"
+    horizon_state: Literal["CONTEXT_NOT_HOLDING_FORECAST"] = "CONTEXT_NOT_HOLDING_FORECAST"
+
+
 class ResearchResponse(ApiEnvelope):
+    decision_trace: DecisionTrace | None = None
+    published_macro: dict | None = None
     source: str = "PYONTRADING2_RESEARCH_COORDINATOR"
     symbol: str | None = None
     research_window_hours: int = Field(default=12, ge=1)
@@ -711,6 +775,7 @@ class ResearchSignalProof(BaseModel):
 
 
 class LiveResearchWatchResponse(ApiEnvelope):
+    decision_id: str | None = None
     """Automatic, completed-candle research watch with explicit abstention states.
 
     This is deliberately not a trade ticket.  The score is evidence coverage,
@@ -779,7 +844,7 @@ class BacktestStrategyResult(BaseModel):
     completed_trials: int = Field(ge=0)
     gross_wins: int = Field(ge=0)
     gross_losses: int = Field(ge=0)
-    gross_points: float
+    gross_points: float | None
     net_points: float | None = Field(default=None, description="Spread-adjusted points only; commission, slippage, swap, and actual-fill quality are unavailable.")
     reason_codes: list[str] = Field(default_factory=list)
 
@@ -795,6 +860,7 @@ class BacktestResponse(ApiEnvelope):
     results: list[BacktestStrategyResult] = Field(default_factory=list)
     cost_model: str
     limitation: str
+    risk_analysis: dict[str, Any] | None = None
 
 
 class WalkForwardMetrics(BaseModel):
@@ -831,6 +897,10 @@ class WalkForwardStrategyResult(BaseModel):
 
 class WalkForwardResponse(ApiEnvelope):
     source: str = "PYONTRADING2_FULL_ARCHIVE_WALK_FORWARD"
+    job_state: Literal["RUNNING", "COMPLETE", "FAILED"] = "COMPLETE"
+    job_id: str | None = None
+    job_started_at_utc: datetime | None = None
+    job_finished_at_utc: datetime | None = None
     symbol: str | None = None
     broker_server: str | None = None
     timeframe: Literal["M5"] = "M5"
@@ -899,4 +969,11 @@ class SettingsPayload(BaseModel):
     us10y_symbol: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]{1,32}$")
     wti_symbol: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]{1,32}$")
     volatility_symbol: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]{1,32}$")
+
+
+# Resolve late model references under the import lock, before worker/HTTP threads
+# can race Pydantic's first-use rebuild and inherit an incomplete base validator.
+SignalHistoryEntry.model_rebuild()
+SignalHistoryResponse.model_rebuild()
+ResearchResponse.model_rebuild()
 

@@ -7,6 +7,7 @@ from app.storage.database import (
     count_completed_candles,
     enqueue_research_job,
     read_completed_candles,
+    read_pipeline_summary,
     read_recent_signal_history,
     read_pending_signal_followups,
     record_model_version,
@@ -18,6 +19,8 @@ from app.storage.database import (
     record_research_run,
     store_completed_candles,
     initialize_database,
+    fail_research_job,
+    recover_interrupted_research_jobs,
 )
 
 
@@ -33,6 +36,100 @@ def candle(index: int, *, completed: bool = True) -> Candle:
         spread_points=30,
         completed=completed,
     )
+
+
+def test_failed_job_retries_are_bounded_and_source_scoped(tmp_path):
+    path = tmp_path / "retries.db"
+    anchor = datetime(2026, 11, 17, tzinfo=UTC)
+    def enqueue(payload):
+        enqueue_research_job(path, job_id="original", job_type="TEST", symbol="XAUUSD",
+                             anchor_time_utc=anchor, created_at_utc=anchor, payload=payload)
+
+    source = {"broker_server": "Demo-A", "feature_set_version": "test-policy"}
+    enqueue(source)
+    job = claim_next_research_job(path)
+    fail_research_job(path, job_id=job["job_id"], reason_codes=["SOURCE_ERROR"])
+    enqueue({**source, "broker_server": "Demo-B"})
+    assert claim_next_research_job(path) is None
+    enqueue({**source, "feature_set_version": "other-policy"})
+    assert claim_next_research_job(path) is None
+    for _ in range(2):
+        enqueue(source)
+        job = claim_next_research_job(path)
+        assert job is not None
+        fail_research_job(path, job_id=job["job_id"], reason_codes=["SOURCE_ERROR"])
+    enqueue(source)
+    assert claim_next_research_job(path) is None
+
+
+def test_pipeline_status_retains_latest_failed_job_reason_after_restarts(tmp_path):
+    path = tmp_path / "failure-status.db"
+    anchor = datetime(2026, 11, 17, tzinfo=UTC)
+    enqueue_research_job(path, job_id="failed", job_type="TEST", symbol="XAUUSD",
+                         anchor_time_utc=anchor, created_at_utc=anchor, payload={})
+    claim_next_research_job(path)
+    fail_research_job(path, job_id="failed", reason_codes=["RESEARCH_WORKER_ERROR", "OperationalError", "SQLITE_BUSY"])
+    failure = read_pipeline_summary(path, symbol="XAUUSD")["latest_failed_job"]
+    assert failure["anchor_time_utc"] == anchor.isoformat()
+    assert failure["completed_at_utc"]
+    assert failure["reason_codes"] == ["RESEARCH_WORKER_ERROR", "OperationalError", "SQLITE_BUSY"]
+    enqueue_research_job(path, job_id="retry", job_type="TEST", symbol="XAUUSD",
+                         anchor_time_utc=anchor, created_at_utc=anchor, payload={})
+    assert claim_next_research_job(path) is not None
+    complete_research_job(path, job_id="failed", reason_codes=[])
+    assert read_pipeline_summary(path, symbol="XAUUSD")["latest_failed_job"] == failure
+    assert read_pipeline_summary(path, symbol="EURUSD")["latest_failed_job"] is None
+
+
+def test_partially_persisted_review_is_not_recomputed_after_failure(tmp_path):
+    path = tmp_path / "partial.db"
+    anchor = datetime(2026, 11, 17, tzinfo=UTC)
+    kwargs = dict(job_id="partial", job_type="TEST", symbol="XAUUSD", anchor_time_utc=anchor,
+                  created_at_utc=anchor, payload={"broker_server": "Demo-A"})
+    enqueue_research_job(path, **kwargs)
+    claim_next_research_job(path)
+    record_research_run(path, run_id="persisted", job_id="partial", observed_at_utc=anchor,
+                        symbol="XAUUSD", anchor_time_utc=anchor, trigger="COMPLETED_M5_BAR",
+                        data_status="LIVE", feature_set_version="test", source_statuses={},
+                        response={}, reason_codes=[])
+    fail_research_job(path, job_id="partial", reason_codes=["LATER_PERSISTENCE_FAILED"])
+    enqueue_research_job(path, **kwargs)
+    assert claim_next_research_job(path) is None
+
+
+def test_restart_does_not_recompute_legacy_interrupted_job_with_a_persisted_run(tmp_path):
+    import sqlite3
+    path = tmp_path / "interrupted-partial.db"
+    anchor = datetime(2026, 11, 17, tzinfo=UTC)
+    enqueue_research_job(path, job_id="partial", job_type="TEST", symbol="XAUUSD",
+                         anchor_time_utc=anchor, created_at_utc=anchor, payload={"broker_server": "Demo-A"})
+    claim_next_research_job(path)
+    record_research_run(path, run_id="persisted", job_id="partial", observed_at_utc=anchor,
+                        symbol="XAUUSD", anchor_time_utc=anchor, trigger="COMPLETED_M5_BAR",
+                        data_status="LIVE", feature_set_version="test", source_statuses={}, response={}, reason_codes=[])
+    recover_interrupted_research_jobs(path)
+    assert claim_next_research_job(path) is None
+    with sqlite3.connect(path) as db:
+        state, reasons = db.execute("SELECT state, reason_codes_json FROM research_jobs").fetchone()
+    assert state == "INVALIDATED"
+    assert "LEGACY_PARTIAL_REVIEW_REQUIRES_AUDIT" in reasons
+
+
+def test_publication_deadline_check_works_within_atomic_worker_review(tmp_path):
+    from app.storage.connection import unit_of_work
+    path = tmp_path / "atomic-publication.db"
+    initialize_database(path)
+    now = datetime.now(UTC)
+    with unit_of_work(path):
+        assert record_signal_history(
+            path, signal_id="atomic-signal", provided_at_utc=now, symbol="XAUUSD", source="TEST",
+            source_timestamp_utc=now, data_status="LIVE", analysis_mode="AUTOMATIC_RESEARCH_WATCH_V1",
+            decision="WATCH_LONG", market_context="TEST", summary="test", event_risk_state="CLEAR",
+            paper_status="NOT_CREATED", input_fingerprint="test", reason_codes=[], payload={},
+            publication_deadline_utc=now + timedelta(minutes=1), quote_observed_at_utc=now,
+            publication_tick_timestamp_utc=now,
+        )
+    assert len(read_recent_signal_history(path, symbol="XAUUSD", limit=10)) == 1
 
 
 def test_completed_candles_are_immutable_and_exclude_forming_bar(tmp_path):

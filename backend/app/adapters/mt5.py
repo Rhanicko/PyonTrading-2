@@ -10,9 +10,10 @@ from threading import RLock
 from typing import Any
 
 from app.config import settings
-from app.market.timestamps import MAX_FUTURE_SOURCE_SECONDS, normalize_broker_timestamp
+from app.market.contracts import validate_contract
+from app.market.timestamps import BrokerClock, MAX_FUTURE_SOURCE_SECONDS, normalize_broker_timestamp
 from app.market.timeframes import TIMEFRAME_NAMES
-from app.schemas.market import Candle, ConnectionResponse, DataStatus, HfmAccountFinancials, HfmAccountStatus, HfmDemoStatus, MarketDepthReport, QuoteResponse, SymbolSummary
+from app.schemas.market import Candle, ConnectionResponse, DataStatus, MarketDepthReport, QuoteResponse, SymbolSummary
 
 
 GOLD_ALIAS_TERMS = ("XAUUSD", "GOLD")
@@ -35,6 +36,9 @@ class MT5Adapter:
         self._mt5: Any | None = None
         self._last_error: str | None = None
         self._session_active = False
+        self._broker_clock = BrokerClock()
+        self._clock_scope: tuple[str, str, int] | None = None
+        self._clock_probe_at: datetime | None = None
         try:
             import MetaTrader5 as mt5  # type: ignore[import-not-found]
 
@@ -147,6 +151,9 @@ class MT5Adapter:
     def shutdown(self) -> None:
         """Release the Python API session without terminating the user's MT5 terminal."""
         self._session_active = False
+        self._broker_clock = BrokerClock()
+        self._clock_scope = None
+        self._clock_probe_at = None
         shutdown = getattr(self._mt5, "shutdown", None)
         if not callable(shutdown):
             return
@@ -212,166 +219,6 @@ class MT5Adapter:
             gold_symbols=gold_symbols,
         )
 
-    @serialized_mt5_call
-    def hfm_account_status(self, configured_symbol: str | None) -> HfmAccountStatus:
-        """Identify an active HFM demo or real account; never read credentials."""
-        observed = datetime.now(UTC)
-        if not self.connect():
-            return HfmAccountStatus(
-                observed_at_utc=observed, data_status=DataStatus.DISCONNECTED,
-                configured_symbol=configured_symbol,
-                reason_codes=[self._last_error or "MT5_TERMINAL_NOT_AVAILABLE"],
-            )
-        terminal = self._mt5.terminal_info()
-        account = self._mt5.account_info()
-        if terminal is None or account is None:
-            return HfmAccountStatus(
-                observed_at_utc=observed, data_status=DataStatus.SOURCE_ERROR,
-                configured_symbol=configured_symbol,
-                reason_codes=["MT5_ACCOUNT_INFORMATION_UNAVAILABLE"],
-            )
-        server = getattr(account, "server", None)
-        company = str(getattr(account, "company", "") or "").casefold().replace(" ", "")
-        mode_value = getattr(account, "trade_mode", None)
-        demo = getattr(self._mt5, "ACCOUNT_TRADE_MODE_DEMO", object())
-        real = getattr(self._mt5, "ACCOUNT_TRADE_MODE_REAL", object())
-        mode = "DEMO" if mode_value == demo else "LIVE" if mode_value == real else "UNKNOWN"
-        reasons = []
-        if not getattr(terminal, "connected", False):
-            reasons.append("MT5_TERMINAL_DISCONNECTED")
-        if not company.startswith(("hfmarkets", "hfm")):
-            reasons.append("HFM_BROKER_NOT_VERIFIED")
-        if not server:
-            reasons.append("BROKER_SERVER_UNAVAILABLE")
-        if mode == "UNKNOWN":
-            reasons.append("ACCOUNT_MODE_UNKNOWN")
-        login = str(getattr(account, "login", "") or "")
-        account_id_suffix = login[-4:] if not reasons and login.isdecimal() and len(login) > 4 else None
-        return HfmAccountStatus(
-            observed_at_utc=observed, data_status=DataStatus.LIVE if not reasons else DataStatus.SOURCE_ERROR,
-            connected=not reasons, account_mode=mode, broker_server=server,
-            account_id_suffix=account_id_suffix,
-            configured_symbol=configured_symbol, reason_codes=reasons,
-        )
-
-    @serialized_mt5_call
-    def hfm_account_financials(self) -> HfmAccountFinancials:
-        """Read current USD values only from a verified HFM terminal session."""
-        observed = datetime.now(UTC)
-        if not self.connect():
-            return HfmAccountFinancials(
-                observed_at_utc=observed, data_status=DataStatus.DISCONNECTED,
-                reason_codes=[self._last_error or "MT5_TERMINAL_NOT_AVAILABLE"],
-            )
-        terminal = self._mt5.terminal_info()
-        account = self._mt5.account_info()
-        if terminal is None or account is None:
-            return HfmAccountFinancials(
-                observed_at_utc=observed, data_status=DataStatus.SOURCE_ERROR,
-                reason_codes=["MT5_ACCOUNT_INFORMATION_UNAVAILABLE"],
-            )
-        server = getattr(account, "server", None)
-        company = str(getattr(account, "company", "") or "").casefold().replace(" ", "")
-        mode_value = getattr(account, "trade_mode", None)
-        demo = getattr(self._mt5, "ACCOUNT_TRADE_MODE_DEMO", object())
-        real = getattr(self._mt5, "ACCOUNT_TRADE_MODE_REAL", object())
-        mode = "DEMO" if mode_value == demo else "LIVE" if mode_value == real else "UNKNOWN"
-        currency = getattr(account, "currency", None)
-        reasons = []
-        if not getattr(terminal, "connected", False):
-            reasons.append("MT5_TERMINAL_DISCONNECTED")
-        if not company.startswith(("hfmarkets", "hfm")):
-            reasons.append("HFM_BROKER_NOT_VERIFIED")
-        if not server:
-            reasons.append("BROKER_SERVER_UNAVAILABLE")
-        if mode == "UNKNOWN":
-            reasons.append("ACCOUNT_MODE_UNKNOWN")
-        if reasons:
-            return HfmAccountFinancials(
-                observed_at_utc=observed, data_status=DataStatus.SOURCE_ERROR,
-                reason_codes=reasons,
-            )
-        login = str(getattr(account, "login", "") or "")
-        suffix = login[-4:] if login.isdecimal() and len(login) > 4 else None
-        if not isinstance(currency, str) or currency.upper() != "USD":
-            return HfmAccountFinancials(
-                observed_at_utc=observed, data_status=DataStatus.NOT_CONFIGURED,
-                account_mode=mode, broker_server=server, account_id_suffix=suffix,
-                currency=currency if isinstance(currency, str) else None,
-                reason_codes=["USD_ACCOUNT_CURRENCY_REQUIRED"],
-            )
-        balance = getattr(account, "balance", None)
-        equity = getattr(account, "equity", None)
-        if any(not isinstance(value, (int, float)) or isinstance(value, bool) or not isfinite(value) for value in (balance, equity)):
-            return HfmAccountFinancials(
-                observed_at_utc=observed, data_status=DataStatus.SOURCE_ERROR,
-                account_mode=mode, broker_server=server, account_id_suffix=suffix,
-                currency="USD", reason_codes=["ACCOUNT_FINANCIALS_INVALID"],
-            )
-        return HfmAccountFinancials(
-            observed_at_utc=observed, data_status=DataStatus.LIVE,
-            account_mode=mode, broker_server=server, account_id_suffix=suffix,
-            currency="USD", balance=float(balance), equity=float(equity),
-        )
-
-    @serialized_mt5_call
-    def hfm_demo_status(
-        self,
-        configured_symbol: str | None,
-        *,
-        expected_login: str | None,
-        expected_server: str | None,
-    ) -> HfmDemoStatus:
-        """Verify the active terminal session without accepting or disclosing credentials."""
-        observed = datetime.now(UTC)
-        if not self.connect():
-            return HfmDemoStatus(
-                observed_at_utc=observed, data_status=DataStatus.DISCONNECTED,
-                configured_symbol=configured_symbol,
-                reason_codes=[self._last_error or "MT5_TERMINAL_NOT_AVAILABLE"],
-            )
-        terminal = self._mt5.terminal_info()
-        account = self._mt5.account_info()
-        if terminal is None or account is None:
-            return HfmDemoStatus(
-                observed_at_utc=observed, data_status=DataStatus.SOURCE_ERROR,
-                configured_symbol=configured_symbol,
-                reason_codes=["MT5_ACCOUNT_INFORMATION_UNAVAILABLE"],
-            )
-
-        server = getattr(account, "server", None)
-        company = str(getattr(account, "company", "") or "").casefold().replace(" ", "")
-        demo = getattr(self._mt5, "ACCOUNT_TRADE_MODE_DEMO", object())
-        real = getattr(self._mt5, "ACCOUNT_TRADE_MODE_REAL", object())
-        mode_value = getattr(account, "trade_mode", None)
-        mode = "DEMO" if mode_value == demo else "LIVE" if mode_value == real else "UNKNOWN"
-        reasons = []
-        if not expected_login or not expected_server:
-            reasons.append("DEMO_ACCOUNT_BINDING_NOT_CONFIGURED")
-        elif str(getattr(account, "login", "")) != expected_login or server != expected_server:
-            reasons.append("DEMO_ACCOUNT_BINDING_MISMATCH")
-        if mode != "DEMO" or not server or "demo" not in server.casefold():
-            reasons.append("HFM_DEMO_ACCOUNT_REQUIRED")
-        if "hfmarkets" not in company and "hfm" not in company:
-            reasons.append("HFM_BROKER_NOT_VERIFIED")
-        if not all((
-            getattr(terminal, "connected", False),
-            getattr(terminal, "trade_allowed", False),
-            getattr(account, "trade_allowed", False),
-            getattr(account, "trade_expert", False),
-        )):
-            reasons.append("TERMINAL_OR_ACCOUNT_TRADING_DISABLED")
-        if getattr(terminal, "tradeapi_disabled", False):
-            reasons.append("MT5_TRADE_API_DISABLED")
-        if not configured_symbol:
-            reasons.append("SYMBOL_NOT_SELECTED")
-        elif self._mt5.symbol_info(configured_symbol) is None:
-            reasons.append("EXACT_BROKER_SYMBOL_UNAVAILABLE")
-        return HfmDemoStatus(
-            observed_at_utc=observed, data_status=DataStatus.LIVE,
-            ready=not reasons, account_mode=mode, broker_server=server,
-            configured_symbol=configured_symbol, reason_codes=reasons,
-        )
 
     @serialized_mt5_call
     def research_instruments(self) -> tuple[DataStatus, list[str], list[dict[str, str]]]:
@@ -389,6 +236,54 @@ class MT5Adapter:
                 discovered.append({"symbol": item.name, "base_currency": base, "quote_currency": quote})
         return DataStatus.LIVE, [], sorted(discovered, key=lambda item: item["symbol"])
 
+    @staticmethod
+    def _valid_clock_tick(tick: Any) -> bool:
+        try:
+            bid, ask = float(tick.bid), float(tick.ask)
+            return isfinite(bid) and isfinite(ask) and 0 < bid <= ask
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+    def _normalize_timestamp(self, symbol: str, raw: datetime, observed: datetime, sample_tick: Any = None):
+        """Calibrate only within the active terminal/account; never replace target prices."""
+        scope = None
+        try:
+            terminal = self._mt5.terminal_info()
+            account = self._mt5.account_info()
+            if terminal and account and terminal.path and account.server and account.login is not None:
+                scope = (str(terminal.path).casefold(), str(account.server), int(account.login))
+        except Exception:
+            pass
+        if scope != self._clock_scope:
+            self._broker_clock = BrokerClock()
+            self._clock_probe_at = None
+            self._clock_scope = scope
+        if scope:
+            if self._valid_clock_tick(sample_tick):
+                self._broker_clock.observe(symbol, raw, observed_at_utc=observed)
+            if self._broker_clock.offset_seconds is None and (self._clock_probe_at is None or (observed - self._clock_probe_at).total_seconds() >= 2):
+                self._clock_probe_at = observed
+                # Only already-visible FX instruments from this same broker. No
+                # symbol selection, aliases, account changes or alternate prices.
+                try:
+                    candidates = [item for item in self._mt5.symbols_get() or ()
+                        if item.name != symbol and getattr(item, "visible", False)
+                        and getattr(item, "currency_base", "") in {"EUR", "GBP", "USD", "JPY", "CHF", "AUD", "CAD", "NZD"}
+                        and getattr(item, "currency_profit", "") in {"EUR", "GBP", "USD", "JPY", "CHF", "AUD", "CAD", "NZD"}]
+                    priority = {("EUR", "USD"): 0, ("USD", "JPY"): 1, ("GBP", "USD"): 2}
+                    candidates.sort(key=lambda item: priority.get((item.currency_base, item.currency_profit), 3))
+                    references = [item.name for item in candidates[:3]]
+                except Exception:
+                    references = []
+                for reference in references:
+                    try:
+                        tick = self._mt5.symbol_info_tick(reference)
+                        if self._valid_clock_tick(tick):
+                            self._broker_clock.observe(reference, datetime.fromtimestamp(tick.time, UTC), observed_at_utc=observed)
+                    except Exception:
+                        continue
+        return normalize_broker_timestamp(raw, observed_at_utc=observed, broker_clock_offset_seconds=self._broker_clock.offset_seconds or 0)
+
     @serialized_mt5_call
     def quote(self, symbol: str | None) -> QuoteResponse:
         observed = datetime.now(UTC)
@@ -401,7 +296,7 @@ class MT5Adapter:
         if info is None or tick is None:
             return QuoteResponse(symbol=symbol, observed_at_utc=observed, data_status=DataStatus.SOURCE_ERROR, reason_codes=["SYMBOL_OR_TICK_UNAVAILABLE", self._error()])
         raw_source_time = datetime.fromtimestamp(tick.time, UTC)
-        timestamp = normalize_broker_timestamp(raw_source_time, observed_at_utc=observed)
+        timestamp = self._normalize_timestamp(symbol, raw_source_time, observed, tick)
         source_time = timestamp.effective_utc
         from app.market.freshness import data_status_for_tick, is_weekend_utc
 
@@ -411,10 +306,26 @@ class MT5Adapter:
             delayed_seconds=settings.delayed_seconds,
             stale_seconds=settings.stale_seconds,
         )
-        point = float(info.point)
+        try:
+            point = float(info.point)
+            metadata = dict(digits=int(info.digits), point=point,
+                tick_size=float(info.trade_tick_size), tick_value=float(info.trade_tick_value),
+                volume_min=float(info.volume_min), volume_max=float(info.volume_max), volume_step=float(info.volume_step),
+                contract_size=float(info.trade_contract_size), stops_level_points=int(info.trade_stops_level),
+                freeze_level_points=int(info.trade_freeze_level))
+            if not 0 <= metadata["digits"] <= 20 or metadata["stops_level_points"] < 0 or metadata["freeze_level_points"] < 0:
+                raise ValueError("INVALID_INTEGER_METADATA")
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return QuoteResponse(symbol=symbol, observed_at_utc=observed, source_timestamp_utc=source_time,
+                raw_source_timestamp_utc=raw_source_time, broker_clock_offset_seconds=timestamp.broker_clock_offset_seconds,
+                timestamp_normalized=timestamp.normalized, data_status=DataStatus.SOURCE_ERROR,
+                reason_codes=["BROKER_CONTRACT_METADATA_INVALID"], tick_age_seconds=age)
         bid, ask = float(tick.bid), float(tick.ask)
         reasons: list[str] = []
-        invalid_quote = not ask >= bid > 0
+        if self._broker_clock.offset_seconds is None:
+            status = DataStatus.SOURCE_ERROR
+            reasons.append("BROKER_CLOCK_CALIBRATION_PENDING" if self._clock_scope else "BROKER_CLOCK_IDENTITY_UNAVAILABLE")
+        invalid_quote = not self._valid_clock_tick(tick)
         if invalid_quote:
             reasons.append("INVALID_OR_CROSSED_QUOTE")
         if timestamp.normalized:
@@ -438,19 +349,15 @@ class MT5Adapter:
                 reason_codes=reasons or ["BROKER_QUOTE_UNVERIFIED"],
                 tick_age_seconds=age,
             )
-        return QuoteResponse(
+        return validate_contract(QuoteResponse(
             symbol=symbol, observed_at_utc=observed, source_timestamp_utc=source_time,
             raw_source_timestamp_utc=raw_source_time,
             broker_clock_offset_seconds=timestamp.broker_clock_offset_seconds,
             timestamp_normalized=timestamp.normalized,
             data_status=status, reason_codes=reasons, bid=bid, ask=ask,
             spread_price=ask - bid, spread_points=(ask - bid) / point if point else None,
-            tick_age_seconds=age, digits=int(info.digits), point=point,
-            tick_size=float(info.trade_tick_size), tick_value=float(info.trade_tick_value),
-            volume_min=float(info.volume_min), volume_max=float(info.volume_max), volume_step=float(info.volume_step),
-            contract_size=float(info.trade_contract_size), stops_level_points=int(info.trade_stops_level),
-            freeze_level_points=int(info.trade_freeze_level),
-        )
+            tick_age_seconds=age, **metadata,
+        ))
 
     @serialized_mt5_call
     def candles(self, symbol: str | None, timeframe: str, limit: int) -> tuple[DataStatus, list[str], list[Candle]]:
@@ -469,10 +376,10 @@ class MT5Adapter:
         raw_latest_open_time = datetime.fromtimestamp(int(rates[-1]["time"]), UTC)
         tick_lookup = getattr(self._mt5, "symbol_info_tick", None)
         raw_tick = tick_lookup(symbol) if callable(tick_lookup) else None
-        timestamp = normalize_broker_timestamp(
-            datetime.fromtimestamp(raw_tick.time, UTC) if raw_tick is not None else raw_latest_open_time,
-            observed_at_utc=observed,
-        )
+        timestamp = self._normalize_timestamp(symbol, datetime.fromtimestamp(raw_tick.time, UTC) if raw_tick is not None else raw_latest_open_time, observed, raw_tick)
+        if self._broker_clock.offset_seconds is None:
+            reason = "FUTURE_BROKER_CANDLE_TIMESTAMP" if raw_latest_open_time > observed + timedelta(seconds=MAX_FUTURE_SOURCE_SECONDS) else "BROKER_CLOCK_CALIBRATION_PENDING"
+            return DataStatus.SOURCE_ERROR, [reason], []
         candles = []
         for index, row in enumerate(rates):
             raw_open_time = datetime.fromtimestamp(int(row["time"]), UTC)
